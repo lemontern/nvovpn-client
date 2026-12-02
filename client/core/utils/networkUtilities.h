@@ -17,9 +17,12 @@ public:
     static bool checkIPv4Format(const QString &ip);
     static bool checkIpSubnetFormat(const QString &ip);
     static bool checkIpv6Enabled();
-    static QPair<QString, QNetworkInterface> getGatewayAndIface();
+    // NvoVPN: routeTarget — адрес сервера; на Windows адаптер выбирается по маршруту до него (см. uplinkIndexTo).
+    static QPair<QString, QNetworkInterface> getGatewayAndIface(const QHostAddress &routeTarget = QHostAddress());
     // Returns the Interface Index that could Route to dst
     static int AdapterIndexTo(const QHostAddress& dst);
+    // NvoVPN: индекс интерфейса, через который система сейчас ходит до dst; -1, если подходящего маршрута нет.
+    static int uplinkIndexTo(const QHostAddress &dst);
 
     static QRegularExpression ipAddressRegExp();
     static QRegExp ipAddressWithSubnetRegExp();

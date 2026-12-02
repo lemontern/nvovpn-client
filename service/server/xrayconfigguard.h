@@ -58,6 +58,27 @@ inline bool hasFileReference(const QJsonValue &value, int depth = 0)
     return false;
 }
 
+// Адрес сервера из первого исходящего подключения: settings.vnext[0].address, settings.servers[0].address
+// или settings.address. Пусто, если такого подключения в конфиге нет.
+inline QString firstOutboundAddress(const QByteArray &configJson)
+{
+    const QJsonArray outbounds = QJsonDocument::fromJson(configJson).object().value(QStringLiteral("outbounds")).toArray();
+    for (const QJsonValue &item : outbounds) {
+        const QJsonObject settings = item.toObject().value(QStringLiteral("settings")).toObject();
+        for (const char *list : { "vnext", "servers" }) {
+            const QString address = settings.value(QLatin1String(list)).toArray().at(0).toObject().value(QStringLiteral("address")).toString();
+            if (!address.isEmpty()) {
+                return address;
+            }
+        }
+        const QString address = settings.value(QStringLiteral("address")).toString();
+        if (!address.isEmpty()) {
+            return address;
+        }
+    }
+    return QString();
+}
+
 } // namespace xrayguard
 
 // Возвращает конфиг, который служба отдаёт xray. Пустой результат — конфиг не принят, причина в reason.

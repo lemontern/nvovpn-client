@@ -190,6 +190,38 @@ int NetworkUtilities::AdapterIndexTo(const QHostAddress& dst) {
     return 0;
 }
 
+// NvoVPN: интерфейс, через который система сейчас, пока туннель ещё не поднят, ходит до dst (лучший маршрут) —
+// так же выбирается интерфейс для AmneziaWG. Если dst не IPv4 (пусто, имя, IPv6), берётся маршрут по умолчанию.
+// Возвращает -1, если маршрута нет или он ведёт в туннель самого приложения (остался от прошлого подключения):
+// тогда вызывающий оставляет прежний выбор.
+int NetworkUtilities::uplinkIndexTo(const QHostAddress &dst)
+{
+    QHostAddress target = dst;
+    if (target.protocol() != QAbstractSocket::IPv4Protocol) {
+        target = QHostAddress(QStringLiteral("8.8.8.8"));
+    }
+
+    const int index = AdapterIndexTo(target);
+    if (index <= 0) {
+        return -1;
+    }
+
+    // Имя и адрес туннеля VLESS задаёт клиент (xrayProtocol.cpp: tun2, 10.33.0.2).
+    const QNetworkInterface iface = QNetworkInterface::interfaceFromIndex(index);
+    bool ownTunnel = iface.humanReadableName() == QLatin1String("tun2");
+    const QList<QNetworkAddressEntry> entries = iface.addressEntries();
+    for (const QNetworkAddressEntry &entry : entries) {
+        if (entry.ip().toString() == QLatin1String("10.33.0.2")) {
+            ownTunnel = true;
+        }
+    }
+    if (ownTunnel) {
+        qWarning() << "Route to" << target.toString() << "points to the VPN tunnel itself, interface index" << index;
+        return -1;
+    }
+    return index;
+}
+
 bool NetworkUtilities::checkIpv6Enabled() {
 #ifdef Q_OS_WIN
     QSettings RegHLM("HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters",
@@ -243,14 +275,20 @@ DWORD GetAdaptersAddressesWrapper(const ULONG Family,
 }
 #endif
 
-QPair<QString, QNetworkInterface> NetworkUtilities::getGatewayAndIface()
+QPair<QString, QNetworkInterface> NetworkUtilities::getGatewayAndIface(const QHostAddress &routeTarget)
 {
+    Q_UNUSED(routeTarget) // используется только в ветке Windows
 #ifdef Q_OS_WIN
     constexpr int BUFF_LEN = 100;
     char buff[BUFF_LEN] = {'\0'};
 
     QString resGateway;
     int resIndex = -1;
+
+    // NvoVPN: нужен адаптер, через который система сейчас ходит до сервера (см. uplinkIndexTo). Прежний выбор —
+    // последний адаптер со шлюзом — остаётся запасным: при двух сетях он мог указать на сеть без интернета.
+    const int routedIndex = uplinkIndexTo(routeTarget);
+    QString routedGateway;
 
     PIP_ADAPTER_ADDRESSES pAdapterAddresses = nullptr;
     DWORD dwRetVal =
@@ -276,6 +314,9 @@ QPair<QString, QNetworkInterface> NetworkUtilities::getGatewayAndIface()
                     
                     resGateway = gw;
                     resIndex = pCurAddress->IfIndex;
+                    if (resIndex == routedIndex) {
+                        routedGateway = gw;
+                    }
                 }
             }
         }
@@ -283,6 +324,10 @@ QPair<QString, QNetworkInterface> NetworkUtilities::getGatewayAndIface()
     }
 
     free(pAdapterAddresses);
+    if (routedIndex > 0) {
+        // У соединения без адреса шлюза (PPPoE, модем) шлюз остаётся пустым, интерфейс при этом известен.
+        return { routedGateway, QNetworkInterface::interfaceFromIndex(routedIndex) };
+    }
     return { resGateway, QNetworkInterface::interfaceFromIndex(resIndex) };
 #endif
 #ifdef Q_OS_LINUX

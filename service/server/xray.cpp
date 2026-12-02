@@ -42,7 +42,9 @@ bool Xray::startXray(const QString &cfg)
         return false;
     }
 
-    const auto gatewayAndIface = NetworkUtilities::getGatewayAndIface();
+    // NvoVPN: адрес сервера из конфига — на Windows по маршруту до него выбирается исходящий интерфейс.
+    const QHostAddress serverAddress(amnezia::xrayguard::firstOutboundAddress(bytes));
+    const auto gatewayAndIface = NetworkUtilities::getGatewayAndIface(serverAddress);
     const QString defaultGateway = gatewayAndIface.first;
     const QNetworkInterface defaultIface = gatewayAndIface.second;
 #ifdef Q_OS_LINUX
@@ -53,6 +55,19 @@ bool Xray::startXray(const QString &cfg)
     if (defaultIface.index() > 0) {
         qDebug() << "[xray] using uplink interface:" << defaultIface.name() << "(" << defaultIface.index() << ")";
     }
+
+#ifdef Q_OS_WIN
+    // NvoVPN: индекс для привязки сокетов берётся прямо из таблицы маршрутов: он не зависит от того, есть ли
+    // у интерфейса адрес шлюза (PPPoE, модем) и описан ли интерфейс в Qt.
+    if (const int routedIdx = NetworkUtilities::uplinkIndexTo(serverAddress); routedIdx > 0) {
+        m_defaultIfaceIdx = routedIdx;
+    }
+    if (m_defaultIfaceIdx > 0) {
+        qInfo() << "[xray] outbound sockets are bound to interface index" << m_defaultIfaceIdx;
+    } else {
+        qWarning() << "[xray] uplink interface is unknown, outbound sockets are not bound";
+    }
+#endif
 
 #ifdef Q_OS_MAC
     m_uplinkIfaceName = defaultIface.name();
