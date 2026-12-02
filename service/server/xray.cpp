@@ -1,4 +1,5 @@
 #include "xray.h"
+#include "xrayconfigguard.h"
 #include "core/utils/networkUtilities.h"
 #ifdef Q_OS_MAC
 #include "router_mac.h"
@@ -34,6 +35,13 @@
 bool Xray::startXray(const QString &cfg)
 {
     qDebug() << "Xray::startXray()";
+    QString rejectReason;
+    QByteArray bytes = amnezia::guardedXrayConfig(cfg, &rejectReason);
+    if (bytes.isEmpty()) {
+        qCritical() << "[xray] config rejected:" << rejectReason;
+        return false;
+    }
+
     const auto gatewayAndIface = NetworkUtilities::getGatewayAndIface();
     const QString defaultGateway = gatewayAndIface.first;
     const QNetworkInterface defaultIface = gatewayAndIface.second;
@@ -65,7 +73,6 @@ bool Xray::startXray(const QString &cfg)
 
     amnezia_xray_setloghandler(ctxLogHandler, this);
 
-    QByteArray bytes = cfg.toUtf8();
     if (auto err = amnezia_xray_configure(bytes.data()); err != nullptr) {
         qDebug() << "[xray] configuration failed: " << err;
         amnezia_xray_free(err);
