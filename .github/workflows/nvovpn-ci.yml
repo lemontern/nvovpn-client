@@ -317,7 +317,9 @@ jobs:
   # ЭТАП 1: добиться компиляции (Qt macos + conan + код). Подпись отключена на сборке
   # (CODE_SIGNING_ALLOWED=NO) — Developer ID подпись + нотаризация + .dmg добавим после зелёной компиляции.
   Build-macOS:
-    runs-on: macos-14
+    # 03.12.2026: образ macos-14 снят GitHub — задание отменялось на старте («The configuration
+    # 'macos-14-arm64-us-default' is not supported», прогон №283). macos-15 — тот же образ, что у Build-iOS.
+    runs-on: macos-15
     env:
       # Дефолт 6.10.1 (публичная сборка, macOS 13+). Через workflow_dispatch можно
       # запустить с 6.8.3 для приватной сборки под Monterey (macOS 12). Push не затрагивается.
