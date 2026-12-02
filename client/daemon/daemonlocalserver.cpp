@@ -12,6 +12,9 @@
 #include "leakdetector.h"
 #include "logger.h"
 
+// После остальных заголовков: на Windows ipcpeer.h подключает windows.h.
+#include "../../ipc/ipcpeer.h"
+
 #if defined(MZ_MACOS) || defined(MZ_LINUX)
 #  include <sys/stat.h>
 #  include <sys/types.h>
@@ -55,6 +58,17 @@ bool DaemonLocalServer::initialize() {
 
     QLocalSocket* socket = m_server.nextPendingConnection();
     Q_ASSERT(socket);
+    if (!socket) {
+      return;
+    }
+
+    // NvoVPN: командовать демоном туннеля может только наше приложение (см. ipc/ipcpeer.h).
+    if (!amnezia::ipcPeerIsTrusted(socket)) {
+      logger.warning() << "Connection rejected";
+      socket->abort();
+      socket->deleteLater();
+      return;
+    }
 
     DaemonLocalServerConnection* connection =
         new DaemonLocalServerConnection(&m_server, socket);
