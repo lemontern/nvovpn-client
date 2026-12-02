@@ -65,9 +65,8 @@ void IpcServerProcess::setInputChannelMode(QProcess::InputChannelMode mode)
 
 void IpcServerProcess::setNativeArguments(const QString &arguments)
 {
-#ifdef Q_OS_WIN
-    m_process->setNativeArguments(arguments);
-#endif
+    // NvoVPN: аргументы принимаются только через setArguments(); клиент этот вызов не использует.
+    Q_UNUSED(arguments)
 }
 
 void IpcServerProcess::setProcessChannelMode(QProcess::ProcessChannelMode mode)
@@ -77,16 +76,18 @@ void IpcServerProcess::setProcessChannelMode(QProcess::ProcessChannelMode mode)
 
 void IpcServerProcess::setProgram(int programId)
 {
-    Q_ASSERT(programId > static_cast<int>(amnezia::PermittedProcess::Invalid) &&
-             programId < static_cast<int>(amnezia::PermittedProcess::PermittedProcessCount));
-    m_program = static_cast<amnezia::PermittedProcess>(programId);
+    // NvoVPN: Q_ASSERT в выпускной сборке не действует, поэтому границы проверяются явно.
+    const bool known = programId > static_cast<int>(amnezia::PermittedProcess::Invalid)
+            && programId < static_cast<int>(amnezia::PermittedProcess::PermittedProcessCount);
+    m_program = known ? static_cast<amnezia::PermittedProcess>(programId) : amnezia::PermittedProcess::Invalid;
     m_process->setProgram(amnezia::permittedProcessPath(m_program));
     m_process->setArguments({});
 }
 
 void IpcServerProcess::setWorkingDirectory(const QString &dir)
 {
-    m_process->setWorkingDirectory(dir);
+    // NvoVPN: рабочий каталог процесса клиент не задаёт.
+    Q_UNUSED(dir)
 }
 
 QByteArray IpcServerProcess::readAll()

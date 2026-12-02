@@ -23,6 +23,12 @@ enum PermittedProcess {
 
 inline QString permittedProcessPath(PermittedProcess pid)
 {
+    // NvoVPN: служба запускает только tun2socks. OpenVPN, IKEv2 (certutil) и внешний WireGuard
+    // в NvoVPN не используются, поэтому путей к ним служба не выдаёт.
+    if (pid != PermittedProcess::Tun2Socks) {
+        return "";
+    }
+
     switch (pid) {
         case PermittedProcess::OpenVPN:
             return Utils::openVpnExecPath();
@@ -58,6 +64,11 @@ inline QStringList sanitizeArguments(PermittedProcess proc, const QStringList &a
     using Validator = std::function<bool(const QString&)>;
     QMap<QString, Validator> namedArgs;
     QList<Validator> positionalArgs;
+
+    // NvoVPN: аргументы принимаются только для tun2socks, см. permittedProcessPath().
+    if (proc != Tun2Socks) {
+        return {};
+    }
 
     switch (proc) {
     case OpenVPN: {
