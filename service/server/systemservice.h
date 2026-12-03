@@ -16,9 +16,11 @@ public:
 protected:
     void start() override;
     void stop() override;
+    // NvoVPN: после выхода из цикла событий служба снимает всё, что в ней поднято (см. systemservice.cpp).
+    int executeApplication() override;
 
 private:
-    LocalServer* m_localServer;
+    LocalServer* m_localServer = nullptr;
 };
 
 #endif // SYSTEMSERVICE_H

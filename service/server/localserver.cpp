@@ -89,13 +89,8 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
         amnezia::IpcSessionWatch::instance().setReleaseHandler(
                 [this](const QString &reason) { releaseAbandonedSession(reason); });
 
-        // При остановке служба снимает всё, что в ней поднято, по сигналу aboutToQuit. К этому моменту обработчик
-        // остановки уже вернул управление диспетчеру служб: пока он его не вернул, остановить службу туннеля
-        // AmneziaWG нельзя (вызов ControlService ждёт 30 секунд и завершается ошибкой). Этот объект при сигнале
-        // ещё жив: SystemService::stop() удаляет его тем же сигналом, но позже. Раньше объект удалялся до сигнала,
-        // и прежний обработчик обращался к уже удалённому демону.
-        QObject::connect(qApp, &QCoreApplication::aboutToQuit, this,
-                         [this]() { releaseAbandonedSession(QStringLiteral("the service is stopping")); });
+        // Снятие при остановке службы делает SystemService::executeApplication() — после выхода из цикла событий.
+        // Прежний обработчик сигнала aboutToQuit убран: объект с демоном к тому моменту был уже удалён.
     }
 #endif
 }
