@@ -4819,6 +4819,10 @@ Create one from the current settings.</source>
         <source>Сессия завершена — возможно, выполнен вход на другом устройстве. Войдите снова.</source>
         <translation>Session terminée — une connexion a peut-être eu lieu sur un autre appareil. Reconnectez-vous.</translation>
     </message>
+    <message>
+        <source>Вход выполнен, но на этом устройстве он не сохранится: системное хранилище ключей недоступно. После перезапуска приложения войдите снова.</source>
+        <translation>Connexion réussie, mais elle ne sera pas enregistrée sur cet appareil : le stockage de clés du système est indisponible. Reconnectez-vous après le redémarrage de l&apos;application.</translation>
+    </message>
 </context>
 <context>
     <name>PopupType</name>

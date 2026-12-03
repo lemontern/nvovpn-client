@@ -4819,6 +4819,10 @@ Create one from the current settings.</source>
         <source>Сессия завершена — возможно, выполнен вход на другом устройстве. Войдите снова.</source>
         <translation>Sessione terminata — potresti aver effettuato l&apos;accesso su un altro dispositivo. Accedi di nuovo.</translation>
     </message>
+    <message>
+        <source>Вход выполнен, но на этом устройстве он не сохранится: системное хранилище ключей недоступно. После перезапуска приложения войдите снова.</source>
+        <translation>Accesso effettuato, ma su questo dispositivo non verrà salvato: l&apos;archivio chiavi di sistema non è disponibile. Dopo il riavvio dell&apos;app accedi di nuovo.</translation>
+    </message>
 </context>
 <context>
     <name>PopupType</name>

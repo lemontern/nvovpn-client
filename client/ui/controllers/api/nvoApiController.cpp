@@ -73,6 +73,10 @@ namespace
     // 05.10.2026 (тикет 353): последний известный статус подписки — чтобы при недоступном API (МТС режет хосты)
     // главный экран не показывал «Подписка неактивна» человеку с оплаченной подпиской. Источник истины — сервер.
     constexpr char HAS_SUB_KEY[] = "Conf/nvoHasSubscription";
+    // 03.12.2026: сохранение входа — отдельным шагом после запросов /user и /servers (см. setToken). Если за
+    // kTokenSaveNoticeMs после этого системное хранилище ключей так и не приняло вход — говорим человеку.
+    constexpr int kTokenSaveDelayMs = 1500;
+    constexpr int kTokenSaveNoticeMs = 5000;
     // Адаптивный коннект: «память» о недавнем провале awg по каждому серверу — следующую попытку
     // на нём начинаем сразу с VLESS (не жжём таймаут там, где DPI режет awg). TTL 30 мин → пере-проба.
     constexpr qint64 kAwgFailTtlSec = 1800;
@@ -133,7 +137,24 @@ NvoApiController::NvoApiController(SecureQSettings *settings, NvoServersModel *s
       m_settings(settings),
       m_serversModel(serversModel)
 {
+    m_tokenSaveTimer = new QTimer(this);
+    m_tokenSaveTimer->setSingleShot(true);
+    m_tokenSaveTimer->setInterval(kTokenSaveDelayMs);
+    connect(m_tokenSaveTimer, &QTimer::timeout, this, &NvoApiController::saveToken);
+    m_tokenNoticeTimer = new QTimer(this);
+    m_tokenNoticeTimer->setSingleShot(true);
+    m_tokenNoticeTimer->setInterval(kTokenSaveNoticeMs);
+    connect(m_tokenNoticeTimer, &QTimer::timeout, this, &NvoApiController::checkTokenSaved);
+    // Приложение закрывают раньше, чем подошло отложенное сохранение, — сохраняем сразу.
+    connect(qApp, &QCoreApplication::aboutToQuit, this, [this]() {
+        if (m_tokenSaveTimer->isActive()) {
+            m_tokenSaveTimer->stop();
+            saveToken();
+        }
+    });
+
     if (m_settings) {
+        connect(m_settings, &SecureQSettings::encryptionKeyArrived, this, &NvoApiController::restoreSavedLogin);
         g_deviceTag = m_settings->value(QString::fromLatin1(DEVICE_TAG_KEY)).toString();
         if (g_deviceTag.isEmpty()) {
             g_deviceTag = QString::number(QRandomGenerator::system()->generate(), 16).rightJustified(8, QLatin1Char('0')).left(6);
@@ -666,22 +687,80 @@ void NvoApiController::setBusy(bool busy)
         m_busy = busy;
         emit busyChanged();
     }
+    if (!busy && m_restoreAfterBusy) {
+        m_restoreAfterBusy = false;
+        QTimer::singleShot(0, this, &NvoApiController::restoreSavedLogin);
+    }
 }
 
 void NvoApiController::setToken(const QString &token)
 {
     const bool wasAuth = !m_token.isEmpty();
     m_token = token;
+    m_tokenSaveTimer->stop();
+    m_tokenNoticeTimer->stop();
     if (m_settings) {
         if (token.isEmpty()) {
             m_settings->remove(QString::fromLatin1(TOKEN_KEY));
         } else {
-            m_settings->setValue(QString::fromLatin1(TOKEN_KEY), token.toUtf8());
+            // Непустой токен приходит сюда только из успешного входа. Сначала смена экрана и запросы с токеном
+            // (их делает вызывающий код сразу после setToken), сохранение — после них, отдельным шагом.
+            m_tokenSaveTimer->start();
         }
     }
     if (wasAuth != !m_token.isEmpty()) {
         emit authenticationChanged();
     }
+}
+
+void NvoApiController::saveToken()
+{
+    if (m_token.isEmpty() || !m_settings) {
+        return;
+    }
+    const QString key = QString::fromLatin1(TOKEN_KEY);
+    m_settings->setValue(key, m_token.toUtf8());   // не ждёт хранилище: нет ключа шифрования — токен остаётся в памяти
+    if (m_settings->isWritePending(key)) {
+        m_tokenNoticeTimer->start();
+    }
+}
+
+void NvoApiController::checkTokenSaved()
+{
+    if (m_token.isEmpty() || !m_settings || m_notRememberedShown) {
+        return;
+    }
+    if (!m_settings->isWritePending(QString::fromLatin1(TOKEN_KEY))) {
+        return;   // хранилище ответило, вход сохранён
+    }
+    // Работаем с токеном в памяти; если хранилище ответит позже, вход допишется сам.
+    m_notRememberedShown = true;
+    qWarning() << "NvoApi: the login is kept in memory only, the system key storage has not accepted it";
+    emit loginNotRemembered();
+}
+
+void NvoApiController::restoreSavedLogin()
+{
+    // Системное хранилище ключей ответило уже после запуска: сохранённый вход при старте прочитать не удалось.
+    // Если человек за это время не вошёл сам — поднимаем сохранённый.
+    if (!m_settings || !m_token.isEmpty()) {
+        return;
+    }
+    if (m_busy) {
+        m_restoreAfterBusy = true;   // идёт вход: экран под руками не меняем, вернёмся после него (setBusy)
+        return;
+    }
+    const QString saved = QString::fromUtf8(m_settings->value(QString::fromLatin1(TOKEN_KEY)).toByteArray());
+    if (saved.isEmpty()) {
+        return;
+    }
+    qInfo() << "NvoApi: the saved login is restored after a late answer of the system key storage";
+    m_token = saved;
+    m_hasSubscription = m_settings->value(QString::fromLatin1(HAS_SUB_KEY), false).toBool();
+    emit subscriptionChanged();
+    emit authenticationChanged();
+    refreshUser();
+    refreshServers();
 }
 
 void NvoApiController::login(const QString &email, const QString &password)

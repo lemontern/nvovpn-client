@@ -4819,6 +4819,10 @@ Create one from the current settings.</source>
         <source>Сессия завершена — возможно, выполнен вход на другом устройстве. Войдите снова.</source>
         <translation>Sitzung beendet — möglicherweise wurde auf einem anderen Gerät angemeldet. Bitte erneut anmelden.</translation>
     </message>
+    <message>
+        <source>Вход выполнен, но на этом устройстве он не сохранится: системное хранилище ключей недоступно. После перезапуска приложения войдите снова.</source>
+        <translation>Die Anmeldung war erfolgreich, wird auf diesem Gerät aber nicht gespeichert: Der Schlüsselspeicher des Systems ist nicht verfügbar. Bitte nach einem Neustart der App erneut anmelden.</translation>
+    </message>
 </context>
 <context>
     <name>PopupType</name>

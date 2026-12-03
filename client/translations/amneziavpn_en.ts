@@ -4819,6 +4819,10 @@ Create one from the current settings.</source>
         <source>Сессия завершена — возможно, выполнен вход на другом устройстве. Войдите снова.</source>
         <translation>Session ended — you may have signed in on another device. Please sign in again.</translation>
     </message>
+    <message>
+        <source>Вход выполнен, но на этом устройстве он не сохранится: системное хранилище ключей недоступно. После перезапуска приложения войдите снова.</source>
+        <translation>You are signed in, but the sign-in will not be saved on this device: the system key storage is unavailable. Please sign in again after restarting the app.</translation>
+    </message>
 </context>
 <context>
     <name>PopupType</name>
