@@ -241,11 +241,16 @@ function Controller () {
         installer.setDefaultPageVisible(QInstaller.StartMenuDirectoryPage, false);
         installer.setDefaultPageVisible(QInstaller.LicenseCheck, false);
 
-        isDesktopAppProcessRunningMessageLoop();
+        // NvoVPN: приложение завершается только после согласия человека на установку. Если прежняя версия
+        // установлена, согласие спрашивает окно ниже, и приложение закрывается уже после ответа «OK»: отказ
+        // ничего не трогает. Если установленной версии нет, проверка идёт сразу, как раньше.
+        if (!appInstalled()) {
+            isDesktopAppProcessRunningMessageLoop();
 
-        if (requestToQuitFromApp === true) {
-            requestToQuit(installer, gui);
-            return;
+            if (requestToQuitFromApp === true) {
+                requestToQuit(installer, gui);
+                return;
+            }
         }
 
         if (runningOnMacOS()) {
@@ -258,6 +263,12 @@ function Controller () {
                                                            qsTr("We need to remove the old installation first. Do you wish to proceed?"),
                                                            QMessageBox.Ok | QMessageBox.Cancel)) {
 
+                isDesktopAppProcessRunningMessageLoop();
+
+                if (requestToQuitFromApp === true) {
+                    requestToQuit(installer, gui);
+                    return;
+                }
 
                 if (appInstalled()) {
                     var resultArray = [];
@@ -313,6 +324,36 @@ function Controller () {
     }
 }
 
+// NvoVPN: установщик сам завершает приложение. Раньше он просил закрыть его руками, а крестик окна приложение
+// только сворачивает в область уведомлений. Служба новой версии после этого сама снимает туннель, если VPN был включён.
+function closeDesktopAppProcess()
+{
+    if (!runningOnWindows()) {
+        return;
+    }
+
+    // Завершение идёт по имени файла. Если сам установщик назван так же, как приложение, он закрыл бы себя.
+    var selfPath = String(installer.value("InstallerFilePath")).replace(/\\/g, "/");
+    var selfName = selfPath.substring(selfPath.lastIndexOf("/") + 1);
+    if (selfName.toLowerCase() === appExecutableFileName().toLowerCase()) {
+        console.log("The installer has the same file name as the application: the application is not closed automatically");
+        return;
+    }
+
+    console.log("Closing the running application: " + appExecutableFileName());
+    installer.execute("taskkill", ["/IM", appExecutableFileName(), "/F"]);
+
+    for (var i = 0; i < 30; i++) {
+        if (!appProcessIsRunning()) {
+            break;
+        }
+        sleep(200);
+    }
+
+    // Пауза, чтобы служба успела снять туннель, оставленный приложением.
+    sleep(3000);
+}
+
 isDesktopAppProcessRunningMessageLoop = function ()
 {
     if (requestToQuitFromApp === true) {
@@ -330,8 +371,17 @@ isDesktopAppProcessRunningMessageLoop = function ()
     desktopAppProcessRunning = appProcessIsRunning();
 
     if (desktopAppProcessRunning) {
-        var result = QMessageBox.warning("QMessageBox", appName() + " installer",
-                                         appName() + " is active. Close the app and press \"Retry\" button to continue installation. Press \"Abort\" button to abort the installer and exit.",
+        closeDesktopAppProcess();
+        desktopAppProcessRunning = appProcessIsRunning();
+    }
+
+    if (desktopAppProcessRunning) {
+        // Запасное окно, если завершить приложение не удалось. Текст (кириллица записана кодами, чтобы не зависеть
+        // от кодировки файла): «NvoVPN: установка» / «NvoVPN запущен, и закрыть его автоматически не получилось.
+        // Закройте приложение сами: значок возле часов → «Закрыть NvoVPN». Затем нажмите «Retry» (повторить).
+        // Чтобы отменить установку, нажмите «Abort» (прервать).»
+        var result = QMessageBox.warning("QMessageBox", appName() + ": \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0430",
+                                         appName() + " \u0437\u0430\u043f\u0443\u0449\u0435\u043d, \u0438 \u0437\u0430\u043a\u0440\u044b\u0442\u044c \u0435\u0433\u043e \u0430\u0432\u0442\u043e\u043c\u0430\u0442\u0438\u0447\u0435\u0441\u043a\u0438 \u043d\u0435 \u043f\u043e\u043b\u0443\u0447\u0438\u043b\u043e\u0441\u044c. \u0417\u0430\u043a\u0440\u043e\u0439\u0442\u0435 \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0435 \u0441\u0430\u043c\u0438: \u0437\u043d\u0430\u0447\u043e\u043a \u0432\u043e\u0437\u043b\u0435 \u0447\u0430\u0441\u043e\u0432 \u2192 \u00ab\u0417\u0430\u043a\u0440\u044b\u0442\u044c NvoVPN\u00bb. \u0417\u0430\u0442\u0435\u043c \u043d\u0430\u0436\u043c\u0438\u0442\u0435 \u00abRetry\u00bb (\u043f\u043e\u0432\u0442\u043e\u0440\u0438\u0442\u044c). \u0427\u0442\u043e\u0431\u044b \u043e\u0442\u043c\u0435\u043d\u0438\u0442\u044c \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0443, \u043d\u0430\u0436\u043c\u0438\u0442\u0435 \u00abAbort\u00bb (\u043f\u0440\u0435\u0440\u0432\u0430\u0442\u044c).",
                                          QMessageBox.Retry | QMessageBox.Abort);
         if (result === QMessageBox.Retry) {
             isDesktopAppProcessRunningMessageLoop();
