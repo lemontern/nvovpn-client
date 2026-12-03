@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QProcess>
 #include <QTemporaryDir>
+#include <QTimer>
 
 #include "amneziaApplication.h"
 #include "logger.h"
@@ -305,6 +306,9 @@ int UpdateController::runWindowsInstaller(const QString &installerPath)
 
     if (success) {
         logger.info() << "Installation process started with PID:" << pid;
+        // NvoVPN: установщику нужно, чтобы приложение было закрыто, — выходим сами, тем же путём, что «Закрыть NvoVPN».
+        // Туннель, если он был включён, после выхода снимает служба.
+        QTimer::singleShot(1500, qApp, &QCoreApplication::quit);
     } else {
         logger.error() << "Failed to start installation process";
         return -1;
