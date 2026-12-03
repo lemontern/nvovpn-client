@@ -8,6 +8,7 @@
 #include "version.h"
 #include "ui/utils/qAutoStart.h"
 #include "logger.h"
+#include "secureQSettings.h"
 #ifdef Q_OS_ANDROID
     #include "platforms/android/android_controller.h"
 #endif
@@ -85,6 +86,7 @@ void SettingsController::toggleLogging(bool enable)
         if (!Logger::init(false)) {
             qWarning() << "Initialization of debug subsystem failed";
         }
+        SecureQSettings::announceKeychainTestMode(); // журнал включили на ходу: пометка тестового режима — первой строкой
     }
 #endif
     Logger::setServiceLogsEnabled(enable);

@@ -5393,6 +5393,10 @@ Create one from the current settings.</source>
         <source>Сессия завершена — возможно, выполнен вход на другом устройстве. Войдите снова.</source>
         <translation type="unfinished"></translation>
     </message>
+    <message>
+        <source>Вход выполнен, но на этом устройстве он не сохранится: системное хранилище ключей недоступно. После перезапуска приложения войдите снова.</source>
+        <translation type="unfinished"></translation>
+    </message>
 </context>
 <context>
     <name>PopupType</name>

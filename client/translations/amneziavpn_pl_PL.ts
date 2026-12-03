@@ -4819,6 +4819,10 @@ Create one from the current settings.</source>
         <source>Сессия завершена — возможно, выполнен вход на другом устройстве. Войдите снова.</source>
         <translation>Sesja zakończona — być może zalogowano się na innym urządzeniu. Zaloguj się ponownie.</translation>
     </message>
+    <message>
+        <source>Вход выполнен, но на этом устройстве он не сохранится: системное хранилище ключей недоступно. После перезапуска приложения войдите снова.</source>
+        <translation>Zalogowano, ale na tym urządzeniu logowanie nie zostanie zapamiętane: systemowy magazyn kluczy jest niedostępny. Po ponownym uruchomieniu aplikacji zaloguj się ponownie.</translation>
+    </message>
 </context>
 <context>
     <name>PopupType</name>

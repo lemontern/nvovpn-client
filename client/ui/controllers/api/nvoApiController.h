@@ -143,6 +143,7 @@ signals:
                      const QString &vpnKey, const QString &awgIp);
     void subscriptionRequired(const QString &message, const QString &reason);  // 403 — отказ /connect (email_unverified|ip_used|trial_used|no_plan|no_subscription)
     void sessionExpired();                      // 401 — токен отозван/истёк (вход на другом устройстве)
+    void loginNotRemembered();                  // вход выполнен, но системное хранилище ключей его не приняло (раз за запуск)
     void errorOccurred(const QString &message);
     void tunnelProbeFinished(bool alive);       // проба туннеля: false = «Подключено», но данные не идут (мёртвый туннель)
 
@@ -164,6 +165,17 @@ private:
     void clearAwgFailure(int serverId);         // снять метку (awg снова встал)
     void setBusy(bool busy);
     void setToken(const QString &token);
+    // 03.12.2026: вход не зависит от системного хранилища ключей (Windows Credential Manager, Android KeyStore,
+    // Keychain). setToken() держит токен в памяти; в хранилище он уходит отдельным шагом — после смены экрана
+    // и запросов /user и /servers. Раньше запись стояла первой и ждала хранилище без предела по времени: пока оно
+    // молчало, приложение оставалось на экране входа и ни одного запроса с токеном не отправляло.
+    void saveToken();                            // отложенное сохранение входа
+    void checkTokenSaved();                      // хранилище так и не приняло вход → один раз сказать человеку
+    void restoreSavedLogin();                    // хранилище ответило позже запуска → поднять сохранённый вход
+    QTimer *m_tokenSaveTimer = nullptr;
+    QTimer *m_tokenNoticeTimer = nullptr;
+    bool m_notRememberedShown = false;
+    bool m_restoreAfterBusy = false;
     void applyUser(const QJsonObject &root);
     QString humanError(QNetworkReply *reply) const;
     void pollGoogleLogin();                      // один тик опроса /auth/poll?ds=...

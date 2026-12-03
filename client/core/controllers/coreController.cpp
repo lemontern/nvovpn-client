@@ -515,6 +515,9 @@ void CoreController::initLogging()
             qWarning() << "Initialization of debug subsystem failed";
         }
     }
+    // Переключатель для стенда (переменная окружения NVOVPN_KEYCHAIN_TEST): если включён — пометка первой
+    // строкой журнала этого запуска, чтобы поддержка видела это по журналу.
+    SecureQSettings::announceKeychainTestMode();
     Logger::setServiceLogsEnabled(enabled);
 #endif
 }
