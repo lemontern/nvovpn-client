@@ -64,6 +64,25 @@ inline bool ipcPeerIsTrusted(QLocalSocket *socket)
 #endif
 }
 
+// Номер процесса на другом конце канала; 0, если узнать не удалось (или не Windows).
+inline qint64 ipcPeerProcessId(QLocalSocket *socket)
+{
+#ifdef Q_OS_WIN
+    if (!socket) {
+        return 0;
+    }
+    HANDLE pipe = reinterpret_cast<HANDLE>(socket->socketDescriptor());
+    ULONG pid = 0;
+    if (pipe == nullptr || pipe == INVALID_HANDLE_VALUE || !GetNamedPipeClientProcessId(pipe, &pid)) {
+        return 0;
+    }
+    return static_cast<qint64>(pid);
+#else
+    Q_UNUSED(socket)
+    return 0;
+#endif
+}
+
 } // namespace amnezia
 
 #endif // IPCPEER_H

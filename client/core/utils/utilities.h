@@ -29,6 +29,8 @@ public:
 
     static bool processIsRunning(const QString &fileName, const bool fullFlag = false);
     static bool killProcessByName(const QString &name);
+    // NvoVPN: завершить оставшиеся процессы этой программы (тот же каталог образа); возвращает их число.
+    static int killOwnStaleProcesses(const QString &exePath);
 
     static QString openVpnExecPath();
     static QString wireguardExecPath();

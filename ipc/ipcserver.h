@@ -18,6 +18,8 @@ class IpcServer : public IpcInterfaceSource
 public:
     explicit IpcServer(QObject *parent = nullptr);
     virtual int createPrivilegedProcess() override;
+    // NvoVPN: завершить процессы, которые приложение запустило и не остановило (см. ipc/ipcsessionwatch.h).
+    void stopAbandonedProcesses();
 
     virtual int routeAddList(const QString &gw, const QStringList &ips) override;
     virtual bool clearSavedRoutes() override;

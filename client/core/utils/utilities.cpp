@@ -8,6 +8,7 @@
 #include <QUrl>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QList>
 
 #include "core/utils/utilities.h"
 
@@ -254,6 +255,81 @@ bool Utils::killProcessByName(const QString &name)
     return false;
 #else
     return QProcess::execute("pkill", { name }) == 0;
+#endif
+}
+
+// NvoVPN: завершить процессы этой программы, оставшиеся от прежнего запуска службы (сценарии установки завершают
+// службу принудительно): они держат сетевой адаптер и не дают подняться новому подключению. Завершается только
+// процесс с тем же именем образа, чей файл лежит в том же каталоге, что и exePath, — сверяется полный путь образа,
+// как в ipc/ipcpeer.h. Программы с таким же именем из других каталогов не трогаются. Сверяется каталог, а не путь
+// целиком: при удалении прежней версии занятый файл может быть переименован на месте.
+// Возвращает число завершённых процессов.
+int Utils::killOwnStaleProcesses(const QString &exePath)
+{
+#ifdef Q_OS_WIN
+    const QString ourPath = QDir::cleanPath(QString(exePath).replace(QLatin1Char('\\'), QLatin1Char('/')));
+    const int ourSlash = ourPath.lastIndexOf(QLatin1Char('/'));
+    if (ourSlash <= 0 || ourSlash == ourPath.size() - 1) {
+        return 0; // нужен полный путь: и каталог, и имя файла
+    }
+    const QString ourDir = ourPath.left(ourSlash);
+    const QString exeName = ourPath.mid(ourSlash + 1);
+
+    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnapshot == INVALID_HANDLE_VALUE)
+        return 0;
+
+    PROCESSENTRY32W pe32;
+    pe32.dwSize = sizeof(PROCESSENTRY32W);
+
+    QList<quint32> candidates; // процессы с нужным именем образа
+    if (Process32FirstW(hSnapshot, &pe32)) {
+        do {
+            QString exeFile = QString::fromWCharArray(pe32.szExeFile);
+            if (exeFile.compare(exeName, Qt::CaseInsensitive) == 0) {
+                candidates.append(static_cast<quint32>(pe32.th32ProcessID));
+            }
+        } while (Process32NextW(hSnapshot, &pe32));
+    }
+    CloseHandle(hSnapshot);
+
+    int killed = 0;
+    for (const quint32 pid : candidates) {
+        HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (hProcess == NULL) {
+            DWORD error = GetLastError();
+            qWarning() << "Can't open process" << exeName << "(PID:" << pid << "). Error:" << printErrorMessage(error);
+            continue;
+        }
+
+        // Наш ли это процесс: каталог полного пути его образа должен совпадать с нашим.
+        wchar_t buffer[MAX_PATH * 4];
+        DWORD length = static_cast<DWORD>(sizeof(buffer) / sizeof(buffer[0]));
+        QString imageDir;
+        if (QueryFullProcessImageNameW(hProcess, 0, buffer, &length) != 0) {
+            const QString imagePath = QDir::cleanPath(QString::fromWCharArray(buffer, static_cast<int>(length)).replace(QLatin1Char('\\'), QLatin1Char('/')));
+            imageDir = imagePath.left(imagePath.lastIndexOf(QLatin1Char('/')));
+        }
+        if (imageDir.isEmpty() || imageDir.compare(ourDir, Qt::CaseInsensitive) != 0) {
+            CloseHandle(hProcess);
+            continue; // чужая программа с тем же именем, либо путь узнать не удалось
+        }
+
+        if (TerminateProcess(hProcess, 0)) {
+            // Ждём выхода: процесс держит сетевой адаптер, новому подключению он нужен свободным.
+            WaitForSingleObject(hProcess, 3000);
+            ++killed;
+            qInfo() << "Stale process terminated:" << exeName << "(PID:" << pid << ")";
+        } else {
+            DWORD error = GetLastError();
+            qWarning() << "Can't terminate stale process" << exeName << "(PID:" << pid << "). Error:" << printErrorMessage(error);
+        }
+        CloseHandle(hProcess);
+    }
+    return killed;
+#else
+    Q_UNUSED(exePath)
+    return 0;
 #endif
 }
 

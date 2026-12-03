@@ -45,5 +45,11 @@ void SystemService::start()
 
 void SystemService::stop()
 {
-    delete m_localServer;
+    // NvoVPN: объект удаляется по сигналу aboutToQuit, после того как служба сняла всё, что в ней поднято
+    // (см. LocalServer). Здесь удалять нельзя: этот метод вызывается, пока обработчик остановки ещё не вернул
+    // управление диспетчеру служб, а в это время остановить службу туннеля AmneziaWG невозможно — вызов
+    // ControlService ждёт 30 секунд и завершается ошибкой, туннель остаётся.
+    LocalServer *server = m_localServer;
+    m_localServer = nullptr;
+    QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, [server]() { delete server; });
 }

@@ -34,6 +34,11 @@ void IpcServerProcess::start()
     }
 
     Utils::killProcessByName(m_process->program());
+#ifdef Q_OS_WIN
+    // NvoVPN: процесс этой же программы, оставшийся от прежнего запуска службы, держит сетевой адаптер и не даёт
+    // подняться новому. Вызов выше на Windows его не находит: он сравнивает полный путь с именем образа.
+    Utils::killOwnStaleProcesses(m_process->program());
+#endif
     m_process->start();
     qDebug() << "IpcServerProcess started, " << m_process->program() << m_process->arguments();
 
@@ -51,6 +56,17 @@ void IpcServerProcess::kill() {
 void IpcServerProcess::close()
 {
     m_process->close();
+}
+
+void IpcServerProcess::stopAbandoned()
+{
+    if (m_process->state() == QProcess::NotRunning) {
+        return;
+    }
+    qInfo() << "IpcServerProcess: stopping the process left by the application:" << m_process->program();
+    m_process->kill();
+    // Ждём выхода: процесс держит сетевой адаптер, новому подключению он нужен свободным.
+    m_process->waitForFinished(3000);
 }
 
 void IpcServerProcess::setArguments(const QStringList &arguments)

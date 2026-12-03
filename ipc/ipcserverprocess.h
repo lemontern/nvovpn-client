@@ -18,6 +18,8 @@ public:
     void terminate() override;
     void kill() override;
     void close() override;
+    // NvoVPN: завершить процесс, который приложение оставило работать, и дождаться его выхода.
+    void stopAbandoned();
 
     void setArguments(const QStringList &arguments) override;
     void setInputChannelMode(QProcess::InputChannelMode mode) override;

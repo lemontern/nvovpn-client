@@ -15,6 +15,7 @@
 
 #include "logger.h"
 #include "ipcpeer.h"
+#include "ipcsessionwatch.h"
 #include "router.h"
 #include "killswitch.h"
 #include "xray.h"
@@ -56,6 +57,7 @@ int IpcServer::createPrivilegedProcess()
             socket->deleteLater();
             return;
         }
+        amnezia::IpcSessionWatch::instance().clientConnected(socket, amnezia::ipcPeerProcessId(socket));
         if (pd.serverNode) {
             pd.serverNode->addHostSideConnection(socket);
             pd.serverNode->enableRemoting(pd.ipcProcess.data());
@@ -70,6 +72,15 @@ int IpcServer::createPrivilegedProcess()
     m_processes.insert(m_localpid, pd);
 
     return m_localpid;
+}
+
+void IpcServer::stopAbandonedProcesses()
+{
+    for (auto it = m_processes.constBegin(); it != m_processes.constEnd(); ++it) {
+        if (it.value().ipcProcess) {
+            it.value().ipcProcess->stopAbandoned();
+        }
+    }
 }
 
 int IpcServer::routeAddList(const QString &gw, const QStringList &ips)

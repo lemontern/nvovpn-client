@@ -36,6 +36,8 @@ class LocalServer : public QObject
 public:
     explicit LocalServer(QObject* parent = nullptr);
     ~LocalServer();
+    // NvoVPN: снять всё, что приложение оставило в службе (см. ipc/ipcsessionwatch.h).
+    void releaseAbandonedSession(const QString &reason);
     QSharedPointer<QLocalServer> m_server;
     IpcServer m_ipcServer;
     QRemoteObjectHost m_serverNode;

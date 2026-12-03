@@ -14,6 +14,7 @@
 
 // После остальных заголовков: на Windows ipcpeer.h подключает windows.h.
 #include "../../ipc/ipcpeer.h"
+#include "../../ipc/ipcsessionwatch.h"
 
 #if defined(MZ_MACOS) || defined(MZ_LINUX)
 #  include <sys/stat.h>
@@ -69,6 +70,7 @@ bool DaemonLocalServer::initialize() {
       socket->deleteLater();
       return;
     }
+    amnezia::IpcSessionWatch::instance().clientConnected(socket, amnezia::ipcPeerProcessId(socket));
 
     DaemonLocalServerConnection* connection =
         new DaemonLocalServerConnection(&m_server, socket);

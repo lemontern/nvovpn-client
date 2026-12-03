@@ -539,6 +539,12 @@ bool RouterWin::StopRoutingIpv6()
     if (auto loopback = findLoopbackIface(); loopback.isValid()) {
         QFuture<bool> res = QtConcurrent::mappedReduced(kIpv6Subnets, [loopback](const QString &subnet) -> bool {
             int res = QProcess::execute("netsh", { "interface", "ipv6", "add", "route", subnet, QString("interface=%1").arg(loopback.index()), "metric=0", "store=active" });
+            if (res != 0) {
+                // NvoVPN: такой маршрут мог остаться от сеанса, который не был снят (службу завершили принудительно).
+                // Убираем его и ставим заново: иначе подключение заканчивалось внутренней ошибкой.
+                QProcess::execute("netsh", { "interface", "ipv6", "delete", "route", subnet, QString("interface=%1").arg(loopback.index()) });
+                res = QProcess::execute("netsh", { "interface", "ipv6", "add", "route", subnet, QString("interface=%1").arg(loopback.index()), "metric=0", "store=active" });
+            }
             return res == 0;
         },
         [](bool &result, bool success) {
