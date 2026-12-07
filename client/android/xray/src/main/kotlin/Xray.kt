@@ -85,14 +85,14 @@ class Xray : Protocol() {
         // Inject SOCKS5 auth before starting xray. Re-uses existing credentials if present.
         ensureInboundAuth(xrayJsonConfig)
 
-        // Резолвим адрес сервера в IP ОДИН раз — и для подмены в xray-конфиге, и для excludeRoute.
-        // Для CDN hostName — домен (xr.*.doveluxe.com): раньше excludeRoute получал домен вместо IP,
-        // реальный CF-IP не исключался из туннеля 0.0.0.0/0, и сокет самого xray к серверу
-        // заворачивался обратно в туннель = петля = чёрная дыра (данные не шли).
+        // Резолвим адрес сервера в IP ОДИН раз — для подмены в xray-конфиге (xray не резолвит домен сам).
+        // 07.12.2026, перенос AmneziaVPN 1efeab81 (#3473): адрес сервера НЕ исключаем из маршрутов VPN —
+        // исключённый маршрут виден в свойствах сети VPN (LinkProperties: «<адрес>/32 throw»).
+        // Петли нет и без исключения: сокеты xray защищены через DialerController { protect(...) } в start().
         val hostName = config.getString("hostName")
         val serverAddr = parseInetAddress(hostName)
         val serverIp = serverAddr.ip
-        val xrayConfig = parseConfig(config, xrayJsonConfig, serverAddr)
+        val xrayConfig = parseConfig(config, xrayJsonConfig)
 
         (xrayJsonConfig.optJSONObject("log") ?: JSONObject().also { xrayJsonConfig.put("log", it) })
             .put("loglevel", "warning")
@@ -113,7 +113,7 @@ class Xray : Protocol() {
         isRunning = true
     }
 
-    private fun parseConfig(config: JSONObject, xrayJsonConfig: JSONObject, serverAddr: InetAddress): XrayConfig {
+    private fun parseConfig(config: JSONObject, xrayJsonConfig: JSONObject): XrayConfig {
         return XrayConfig.build {
             addAddress(XrayConfig.DEFAULT_IPV4_ADDRESS)
 
@@ -127,9 +127,6 @@ class Xray : Protocol() {
 
             addRoute(InetNetwork("0.0.0.0", 0))
             addRoute(InetNetwork("2000::0", 3))
-            // Исключаем из туннеля именно резолвнутый IP сервера (а не домен) — иначе сокет xray
-            // к CDN-серверу (домен за Cloudflare) заворачивается обратно в туннель = петля.
-            excludeRoute(InetNetwork(serverAddr))
 
             config.optString("mtu").let {
                 if (it.isNotBlank()) setMtu(it.toInt())
