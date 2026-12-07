@@ -262,7 +262,11 @@ void AmneziaApplication::startLocalServer() {
             QLocalSocket *clientConnection = server->nextPendingConnection();
             clientConnection->deleteLater();
         }
-        emit m_coreController->pageController()->raiseMainWindow(); //TODO
+        // Второй экземпляр может постучаться, пока этот ещё запускается: сервер слушает раньше, чем создан
+        // m_coreController, а его конструктор крутит цикл событий (например, пока ждёт хранилище ключей).
+        if (m_coreController && m_coreController->pageController()) {
+            emit m_coreController->pageController()->raiseMainWindow(); //TODO
+        }
     });
 }
 #endif

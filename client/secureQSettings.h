@@ -75,7 +75,7 @@ private:
     bool ensureEncKey(bool mayWait) const;      // m_mutex захвачен
     void beginKeyLoad() const;                  // m_mutex захвачен, любой поток
     void startKeyLoad();                        // поток объекта
-    void applyLoadedKey(bool ok, const QByteArray &key, const QByteArray &iv); // поток объекта
+    void applyLoadedKey(bool ok, const QByteArray &key, const QByteArray &iv, const QStringList &messages); // поток объекта
     void noteKeyWanted() const;                 // m_mutex захвачен, любой поток
     void armKeyRetryTimer(bool soon);           // поток объекта
     bool keyWanted() const;                     // m_mutex захвачен

@@ -15,9 +15,12 @@
 #include <QThread>
 #include <QTimer>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <utility>
+
+#include <openssl/rand.h>
 
 using namespace QKeychain;
 
@@ -45,6 +48,10 @@ namespace {
     constexpr int keyReadRetryMs = 500;
     // Паузы между новыми обращениями к хранилищу после отказа (последняя повторяется).
     constexpr int keyRetryDelaysMs[] = { 15000, 60000, 300000, 900000 };
+
+    // Приложение закрывается: поток хранилища ключей, если он проснётся из долгого вызова системы уже после
+    // этого, ничего не продолжает и к остальному приложению не обращается.
+    std::atomic<bool> keychainShuttingDown { false };
 
     // Переключатель для проверки на стенде, см. SecureQSettings::keychainTestModeDescription().
     struct KeychainTestMode
@@ -94,6 +101,7 @@ static QThread *keychainThread()
         created->start();
         if (qApp) {
             QObject::connect(qApp, &QCoreApplication::aboutToQuit, created, [created]() {
+                keychainShuttingDown = true;
                 created->quit();
                 created->wait(300);
             });
@@ -126,26 +134,20 @@ public:
         bool ok = false;
         QByteArray key;
         QByteArray iv;
+        QStringList messages; // что пошло не так; в журнал это пишет владелец в своём потоке
     };
     using Done = std::function<void(const Result &)>;
 
     // Вызывать в потоке загрузчика; ответ приходит в нём же.
     void load(const Done &done)
     {
+        m_messages.clear();
         obtain(QString::fromLatin1(settingsKeyTag), [this, done](const QByteArray &key) {
             if (key.isEmpty()) {
-                done(Result {});
+                finish(done, {}, {});
                 return;
             }
-            obtain(QString::fromLatin1(settingsIvTag), [done, key](const QByteArray &iv) {
-                Result result;
-                if (!iv.isEmpty()) {
-                    result.ok = true;
-                    result.key = key;
-                    result.iv = iv;
-                }
-                done(result);
-            });
+            obtain(QString::fromLatin1(settingsIvTag), [this, done, key](const QByteArray &iv) { finish(done, key, iv); });
         });
     }
 
@@ -154,9 +156,30 @@ private:
     using WriteDone = std::function<void(QKeychain::Error error, const QString &errorString)>;
     using TagDone = std::function<void(const QByteArray &data)>; // пусто = получить не удалось
 
-    static bool isExplicitError(QKeychain::Error error)
+    void finish(const Done &done, const QByteArray &key, const QByteArray &iv)
     {
-        return error != QKeychain::NoError && error != QKeychain::EntryNotFound;
+        Result result;
+        if (!key.isEmpty() && !iv.isEmpty()) {
+            result.ok = true;
+            result.key = key;
+            result.iv = iv;
+        }
+        result.messages = m_messages;
+        m_messages.clear();
+        done(result);
+    }
+
+    // Случайные байты для нового ключа шифрования, на весь размер (как CryptoUtils::generateRandomBytes в исходном
+    // проекте). generatePrivateSalt() из QSimpleCrypto для этого не годится: она заполняет случайными только
+    // 2 байта, остальные читает из стека за границей своего массива. Ошибка генератора — это ошибка создания
+    // ключа (пустой результат), запасного варианта послабее нет.
+    static QByteArray randomBytes(int size)
+    {
+        QByteArray buffer(size, Qt::Uninitialized);
+        if (RAND_bytes(reinterpret_cast<unsigned char *>(buffer.data()), size) != 1) {
+            return {};
+        }
+        return buffer;
     }
 
     void obtain(const QString &tag, const TagDone &done)
@@ -166,23 +189,24 @@ private:
                 done(data);
                 return;
             }
-            if (!isExplicitError(error)) {
+            if (error == QKeychain::EntryNotFound) {
                 create(tag, done); // хранилище ответило: записи нет (первый запуск)
                 return;
             }
-            // Явная ошибка чтения. Разовый сбой не должен стоить человеку сохранённого входа: одна повторная
-            // попытка, и только потом новый ключ — так приложение само восстанавливается, когда ключ
-            // в хранилище системы утрачен (бывает на Android).
-            qCritical() << "SecureQSettings: keychain read error for" << tag << ":" << errorString
-                        << "- one more attempt";
+            // Явная ошибка чтения либо «успех» с пустыми данными (так Android сообщает о сбое расшифровки).
+            // Разовый сбой не должен стоить человеку сохранённого входа: одна повторная попытка, и только потом
+            // новый ключ — так приложение само восстанавливается, когда ключ в хранилище системы утрачен.
+            m_messages << QStringLiteral("keychain read of %1 failed (%2), one more attempt")
+                                  .arg(tag, error == QKeychain::NoError ? QStringLiteral("empty data") : errorString);
             QTimer::singleShot(keyReadRetryMs, this, [this, tag, done]() {
                 read(tag, [this, tag, done](QKeychain::Error error, const QByteArray &data, const QString &errorString) {
                     if (error == QKeychain::NoError && !data.isEmpty()) {
                         done(data);
                         return;
                     }
-                    if (isExplicitError(error)) {
-                        qCritical() << "SecureQSettings: keychain read error for" << tag << ":" << errorString;
+                    if (error != QKeychain::EntryNotFound) {
+                        m_messages << QStringLiteral("keychain read of %1 failed again (%2), creating a new value")
+                                              .arg(tag, error == QKeychain::NoError ? QStringLiteral("empty data") : errorString);
                     }
                     create(tag, done);
                 });
@@ -192,25 +216,25 @@ private:
 
     void create(const QString &tag, const TagDone &done)
     {
-        QSimpleCrypto::QBlockCipher cipher;
-        const QByteArray fresh = cipher.generatePrivateSalt(32);
+        // длина прежняя — 32 байта и у ключа, и у вектора: уже сохранённое у людей читается как раньше
+        const QByteArray fresh = randomBytes(32);
         if (fresh.isEmpty()) {
-            qCritical() << "SecureQSettings: unable to generate a new value for" << tag;
+            m_messages << QStringLiteral("unable to generate a new value for %1: the random generator failed").arg(tag);
             done({});
             return;
         }
 
         write(tag, fresh, [this, tag, fresh, done](QKeychain::Error error, const QString &errorString) {
             if (error != QKeychain::NoError) {
-                qCritical() << "SecureQSettings: keychain write error for" << tag << ":" << errorString;
+                m_messages << QStringLiteral("keychain write of %1 failed (%2)").arg(tag, errorString);
                 done({});
                 return;
             }
             // check
-            read(tag, [tag, fresh, done](QKeychain::Error, const QByteArray &stored, const QString &) {
+            read(tag, [this, tag, fresh, done](QKeychain::Error, const QByteArray &stored, const QString &) {
                 if (stored != fresh) {
-                    qCritical() << "SecureQSettings: unable to store" << tag << "in keychain" << fresh.size()
-                                << stored.size();
+                    m_messages << QStringLiteral("unable to store %1 in keychain (%2 bytes written, %3 read back)")
+                                          .arg(tag).arg(fresh.size()).arg(stored.size());
                     done({});
                     return;
                 }
@@ -230,8 +254,11 @@ private:
             auto *job = new ReadPasswordJob(QString::fromLatin1(keyChainName));
             job->setAutoDelete(true);
             job->setKey(tag);
-            QObject::connect(job, &Job::finished, this,
-                             [job, done]() { done(job->error(), job->binaryData(), job->errorString()); });
+            QObject::connect(job, &Job::finished, this, [job, done]() {
+                if (!keychainShuttingDown) {
+                    done(job->error(), job->binaryData(), job->errorString());
+                }
+            });
             job->start();
         });
     }
@@ -247,7 +274,11 @@ private:
             job->setAutoDelete(true);
             job->setKey(tag);
             job->setBinaryData(data);
-            QObject::connect(job, &Job::finished, this, [job, done]() { done(job->error(), job->errorString()); });
+            QObject::connect(job, &Job::finished, this, [job, done]() {
+                if (!keychainShuttingDown) {
+                    done(job->error(), job->errorString());
+                }
+            });
             job->start();
         });
     }
@@ -255,6 +286,9 @@ private:
     // Одно обращение к хранилищу с учётом переключателя для стенда (без него — сразу).
     void call(const std::function<void(bool fail)> &start)
     {
+        if (keychainShuttingDown) {
+            return;
+        }
         const KeychainTestMode &mode = keychainTestMode();
         if (!mode.active()) {
             start(false);
@@ -263,11 +297,15 @@ private:
         const bool fail = mode.fail;
         if (mode.delayMs > 0 && qApp && QThread::currentThread() != qApp->thread()) {
             QThread::msleep(mode.delayMs); // отдельный поток: как вызов системы, который долго не возвращается
-            start(fail);
+            if (!keychainShuttingDown) {
+                start(fail);
+            }
             return;
         }
         QTimer::singleShot(mode.delayMs, this, [start, fail]() { start(fail); });
     }
+
+    QStringList m_messages;
 };
 
 SecureQSettings::SecureQSettings(const QString &organization, const QString &application, QObject *parent, bool enableEncryption)
@@ -282,6 +320,13 @@ SecureQSettings::SecureQSettings(const QString &organization, const QString &app
     if (encryptionRequired() && !encrypted) {
         for (const QString &key : m_settings.allKeys()) {
             if (encryptedKeys.contains(key)) {
+                // Уже зашифрованное значение переносить незачем (отметка Conf/encrypted пропадает после сброса
+                // настроек, а значения при этом зашифрованы). И нельзя: при недоступном ключе чтение вернуло бы
+                // пусто, а запись пустого стёрла бы сохранённое.
+                const QVariant stored = m_settings.value(key);
+                if (stored.userType() == QMetaType::QByteArray && stored.toByteArray().startsWith(magicString)) {
+                    continue;
+                }
                 const QVariant &val = value(key);
                 setValue(key, val);
             }
@@ -326,7 +371,8 @@ QVariant SecureQSettings::value(const QString &key, const QVariant &defaultValue
 
             if (!ensureEncKey(true)) {
                 // Ключа нет: системное хранилище ещё не ответило или отказало. Результат не кэшируем —
-                // когда ключ придёт, значение прочитается (подписчикам об этом скажет encryptionKeyArrived).
+                // когда ключ придёт, значение прочитается; о приходе ключа сообщит encryptionKeyArrived
+                // (на него подписан вход; список серверов до следующей записи остаётся пустым).
                 qCritical() << "SecureQSettings::value Decryption requested, but the key is not available";
                 m_encryptedReadMissed = true;
                 noteKeyWanted();
@@ -562,14 +608,18 @@ void SecureQSettings::startKeyLoad()
                 return;
             }
             QMetaObject::invokeMethod(owner, [owner, result]() {
-                owner->applyLoadedKey(result.ok, result.key, result.iv);
+                owner->applyLoadedKey(result.ok, result.key, result.iv, result.messages);
             }, Qt::QueuedConnection);
         });
     }, Qt::QueuedConnection);
 }
 
-void SecureQSettings::applyLoadedKey(bool ok, const QByteArray &key, const QByteArray &iv)
+void SecureQSettings::applyLoadedKey(bool ok, const QByteArray &key, const QByteArray &iv, const QStringList &messages)
 {
+    for (const QString &message : messages) {
+        qCritical().noquote() << "SecureQSettings:" << message;
+    }
+
     bool arrivedAfterMiss = false;
     {
         QMutexLocker locker(&m_mutex);
