@@ -73,10 +73,12 @@ namespace
     // 05.10.2026 (тикет 353): последний известный статус подписки — чтобы при недоступном API (МТС режет хосты)
     // главный экран не показывал «Подписка неактивна» человеку с оплаченной подпиской. Источник истины — сервер.
     constexpr char HAS_SUB_KEY[] = "Conf/nvoHasSubscription";
-    // 03.12.2026: сохранение входа — отдельным шагом после запросов /user и /servers (см. setToken). Если за
-    // kTokenSaveNoticeMs после этого системное хранилище ключей так и не приняло вход — говорим человеку.
+    // 03.12.2026: сохранение входа — отдельным шагом после запросов /user и /servers (см. setToken): по первому
+    // ответу сервера на запрос с токеном, а если ответа нет — через kTokenSaveDelayMs. Если за kTokenSaveNoticeMs
+    // после этого системное хранилище ключей так и не приняло вход — говорим человеку. Срок с запасом: первая
+    // запись на Android — это создание двух пар ключей в хранилище системы, на слабых устройствах оно небыстрое.
     constexpr int kTokenSaveDelayMs = 1500;
-    constexpr int kTokenSaveNoticeMs = 5000;
+    constexpr int kTokenSaveNoticeMs = 15000;
     // Адаптивный коннект: «память» о недавнем провале awg по каждому серверу — следующую попытку
     // на нём начинаем сразу с VLESS (не жжём таймаут там, где DPI режет awg). TTL 30 мин → пере-проба.
     constexpr qint64 kAwgFailTtlSec = 1800;
@@ -181,6 +183,12 @@ NvoApiController::NvoApiController(SecureQSettings *settings, NvoServersModel *s
     connect(m_nam, &QNetworkAccessManager::finished, this, [this](QNetworkReply *r) {
         if (!isConnectivityError(r)) {
             m_baseSwitchesInRow = 0;
+        }
+        // Первый ответ на запрос с токеном после входа: запросы ушли и вернулись — теперь сохраняем вход,
+        // не дожидаясь запасного таймера.
+        if (m_tokenSaveTimer->isActive() && r->request().hasRawHeader(QByteArrayLiteral("Authorization"))) {
+            m_tokenSaveTimer->stop();
+            saveToken();
         }
     });
 
@@ -705,6 +713,9 @@ void NvoApiController::setToken(const QString &token)
         } else {
             // Непустой токен приходит сюда только из успешного входа. Сначала смена экрана и запросы с токеном
             // (их делает вызывающий код сразу после setToken), сохранение — после них, отдельным шагом.
+            // Прежний сохранённый вход убираем сразу: если приложение закроют раньше, чем сохранится новый,
+            // при следующем запуске не должен подняться вход под прежним аккаунтом.
+            m_settings->remove(QString::fromLatin1(TOKEN_KEY));
             m_tokenSaveTimer->start();
         }
     }
@@ -761,6 +772,7 @@ void NvoApiController::restoreSavedLogin()
     emit authenticationChanged();
     refreshUser();
     refreshServers();
+    syncPendingIap();   // iOS: разовая досылка покупок при запуске уже прошла с пустым токеном
 }
 
 void NvoApiController::login(const QString &email, const QString &password)
