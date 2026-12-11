@@ -1,6 +1,8 @@
 #include "coreController.h"
 
 #include <QDirIterator>
+#include <QHostAddress>
+#include <QNetworkInterface>
 #include <QOperatingSystemVersion>
 #include <QTranslator>
 #include <QTimer>
@@ -9,6 +11,7 @@
 #include "core/controllers/selfhosted/installController.h"
 #include "core/controllers/selfhosted/importController.h"
 #include "core/controllers/coreSignalHandlers.h"
+#include "core/utils/constants/protocolConstants.h"
 #include "logger.h"
 #include "secureQSettings.h"
 
@@ -36,6 +39,49 @@ namespace {
     // счётчик забывается (сеть у человека могла измениться — новая попытка должна получить свои две).
     constexpr int kDeadTunnelMaxRetries = 2;
     constexpr int kDeadTunnelForgetSec = 300;
+
+    // 12.12.2026, сторож живости посреди сессии (SessionSentinel).
+    // Тот же путь после его смерти поднимаем заново не чаще раза в это время: умер снова раньше — уходим на запасной.
+    constexpr int kSameRaiseMemorySec = 600;
+    // Проверку обычной сетью начинаем, когда туннель действительно снят: ждём этого состояния не дольше
+    // kTeardownWaitMaxMs, опрашивая раз в kTeardownPollMs, и даём маршруту kTeardownSettleMs на возврат.
+    constexpr int kTeardownPollMs = 300;
+    constexpr int kTeardownWaitMaxMs = 10000;
+    constexpr int kTeardownSettleMs = 800;
+
+    // Есть ли у устройства поднятый сетевой интерфейс с адресом, кроме петли и самого туннеля xray (его адрес известен).
+    // Нет ни одного — сети нет вовсе (Wi-Fi выключен, кабель вынут, сон): в таком случае туннель не трогаем.
+    // Посторонние виртуальные интерфейсы (гипервизоры, контейнеры) считаются «сетью»: тогда связь проверит проба
+    // обычной сетью — это лишний шаг, но не ошибка.
+    bool deviceHasNetworkLink()
+    {
+        const QHostAddress tunAddress(QString::fromLatin1(amnezia::protocols::xray::defaultLocalAddr));
+        const QList<QNetworkInterface> interfaces = QNetworkInterface::allInterfaces();
+        for (const QNetworkInterface &iface : interfaces) {
+            const QNetworkInterface::InterfaceFlags flags = iface.flags();
+            if (!flags.testFlag(QNetworkInterface::IsUp) || !flags.testFlag(QNetworkInterface::IsRunning)
+                    || flags.testFlag(QNetworkInterface::IsLoopBack)) {
+                continue;
+            }
+            bool isTunnel = false;
+            bool hasAddress = false;
+            const QList<QNetworkAddressEntry> entries = iface.addressEntries();
+            for (const QNetworkAddressEntry &entry : entries) {
+                const QHostAddress ip = entry.ip();
+                if (ip == tunAddress) {
+                    isTunnel = true;
+                    break;
+                }
+                if (!ip.isLoopback() && !ip.isLinkLocal()) {
+                    hasAddress = true;
+                }
+            }
+            if (!isTunnel && hasAddress) {
+                return true;
+            }
+        }
+        return false;
+    }
 
 }
 
@@ -291,6 +337,12 @@ void CoreController::initControllers()
         if (m_nvoApiController->serviceSwitching()) {
             return;
         }
+        if (!m_connectionUiController->isConnected() && !m_connectionUiController->isConnectionInProgress()) {
+            // Туннеля больше нет (отключение, ошибка): сторожить нечего. Снятие туннеля самим сторожем сюда не
+            // доходит — на это время стоит m_stealthFallbackPending. «Переподключение» после смены сети или сна
+            // тоже не доходит: оно идёт как подключение в процессе.
+            m_sessionSentinel->disarm();
+        }
         if (m_connectionUiController->isConnected()) {
             m_stealthWatchdog->stop();
             m_nvoApiController->clearAutoConnectFlag();   // успешно подключились — «авто-старт» больше не в силе
@@ -335,48 +387,29 @@ void CoreController::initControllers()
             // 11.12.2026: туннель заведомо несёт данные — событие tunnel_up (или итог перехода) и отправка очереди.
             if (m_connectionUiController->isConnected() && !m_nvoApiController->serviceSwitching()) {
                 m_nvoApiController->flushConnectionEvents();
+                m_recoveryChain = false;   // данные идут: восстановление, если оно шло, закончено
+                rearmSessionSentinel();    // 12.12.2026: дальше за живостью посреди сессии следит сторож
             }
         }
         if (alive || m_stealthFallbackPending || m_nvoApiController->serviceSwitching()
                 || !m_connectionUiController->isConnected()) {
             return;
         }
-        m_nvoApiController->reportTunnelDead(QStringLiteral("probe_fail"));   // «Подключено», но проба сквозь туннель не прошла
-        if (m_awgTunnelWasUp && m_nvoApiController->stealthMode() == 1) {
-            // awg «подключён», но трафик не идёт → рвём awg и уходим на VLESS (teardown-first, как обычный фолбек).
-            startStealthFallback();
+        if (m_sessionSentinel->holding()) {
+            return;   // ждём сеть устройства: молчание пробы сейчас не новость и не повод менять путь
+        }
+        if (!m_recoveryChain && m_nvoApiController->sessionProven() && sessionSentinelApplies()) {
+            // 12.12.2026: данные в этой сессии уже шли, а сейчас проба молчит. Так бывает после сна и смены сети:
+            // туннель перезапущен, а Wi-Fi ещё не вернулся. Посреди сессии это чаще пропавшая сеть устройства, чем
+            // перекрытый путь, поэтому решает сторож: подтверждение, проверка сети и только потом действие.
+            // Раньше такая проба сразу запускала перебор путей и серверов и без сети кончалась отключением.
+            m_sessionSentinel->suspect();
             return;
         }
-        if (m_nvoApiController->hasNextPath()) {
-            // 11.12.2026: VLESS «подключён», а данные не идут, и у этого же сервера есть ещё пути (через CDN, через
-            // российские входы). Пробуем их раньше, чем менять сервер или показывать ошибку. На Android это делает служба.
-            startPathFallback();
-            return;
-        }
-        // Прошлая карусель нод была давно — начинаем счёт заново (сети меняются).
-        if (m_deadTunnelRetryAt.isValid()
-                && m_deadTunnelRetryAt.secsTo(QDateTime::currentDateTime()) > kDeadTunnelForgetSec) {
-            m_deadTunnelRetries = 0;
-            m_deadTunnelRetryAt = {};
-        }
-        if (m_nvoApiController->selectedServerId() < 0 && m_deadTunnelRetries < kDeadTunnelMaxRetries) {
-            // «Авто» и крайний протокол мёртв: молча пробуем следующую ноду. Порядок как в фолбеке —
-            // сначала рвём туннель (иначе запрос за конфигом уйдёт в чёрную дыру), потом запрос.
-            ++m_deadTunnelRetries;
-            m_deadTunnelRetryAt = QDateTime::currentDateTime();
-            m_connectionUiController->closeConnection();
-            QTimer::singleShot(kStealthRouteRestoreMs, this, [this]() {
-                m_nvoApiController->connectAfterDeadTunnel();
-            });
-        } else {
-            // Явно выбранная страна либо ноды кончились — честный статус вместо ложного «Подключено».
-            m_connectionUiController->closeConnection();
-            m_nvoApiController->reportConnectFail(QStringLiteral("dead_tunnel"));
-            emit m_pageController->showErrorMessage(
-                tr("Соединение установлено, но данные не проходят — вероятно, ваша сеть блокирует VPN. "
-                   "Попробуйте другой сервер или другую сеть."));
-        }
+        handleDeadTunnel(false);
     });
+
+    initSessionSentinel();
 
     // NvoVPN connect-оркестрация: готовый awg .conf (или vless:// при фолбеке/Stealth) из POST /connect →
     // движок коннекта Amnezia. Держим ровно один сервер: удаляем прежние, импортируем свежий, подключаем.
@@ -385,6 +418,11 @@ void CoreController::initControllers()
                 m_stealthWatchdog->stop();
                 // Пришёл свежий конфиг — отложенный (ещё не ушедший) фолбек больше не актуален.
                 m_stealthFallbackPending = false;
+                // 12.12.2026: новая попытка (нажатие, запасной путь, другой сервер) отменяет то, чем был занят сторож
+                // живости; после её удачной пробы он взводится заново. Подъём того же пути самим сторожем — не в счёт.
+                if (!m_sentinelRaising) {
+                    m_sessionSentinel->disarm();
+                }
                 // Прежний туннель сейчас будет снесён ради нового: разрыв запланированный,
                 // принимать его за обрыв связи нельзя (иначе смена страны уводила бы на VLESS).
                 m_awgTunnelWasUp = false;
@@ -413,6 +451,209 @@ void CoreController::initControllers()
                     }
                 }
             });
+}
+
+// Туннель «подключён», а данные не идут (проба сквозь него не прошла). До 12.12.2026 этот код стоял прямо в обработчике
+// пробы; вынесен, потому что сюда же приходит сторож живости посреди сессии — с уже снятым туннелем (tunnelDown).
+void CoreController::handleDeadTunnel(bool tunnelDown)
+{
+    m_nvoApiController->reportTunnelDead(QStringLiteral("probe_fail"));   // «Подключено», но проба сквозь туннель не прошла
+    if (!tunnelDown && m_awgTunnelWasUp && m_nvoApiController->stealthMode() == 1) {
+        // awg «подключён», но трафик не идёт → рвём awg и уходим на VLESS (teardown-first, как обычный фолбек).
+        startStealthFallback();
+        return;
+    }
+    if (m_nvoApiController->hasNextPath()) {
+        // 11.12.2026: VLESS «подключён», а данные не идут, и у этого же сервера есть ещё пути (через CDN, через
+        // российские входы). Пробуем их раньше, чем менять сервер или показывать ошибку. На Android это делает служба.
+        m_recoveryChain = true;
+        if (tunnelDown) {
+            m_nvoApiController->connectViaNextPath();   // туннель уже снят, маршрут вернулся — ждать нечего
+        } else {
+            startPathFallback();
+        }
+        return;
+    }
+    // Прошлая карусель нод была давно — начинаем счёт заново (сети меняются).
+    if (m_deadTunnelRetryAt.isValid()
+            && m_deadTunnelRetryAt.secsTo(QDateTime::currentDateTime()) > kDeadTunnelForgetSec) {
+        m_deadTunnelRetries = 0;
+        m_deadTunnelRetryAt = {};
+    }
+    if (m_nvoApiController->selectedServerId() < 0 && m_deadTunnelRetries < kDeadTunnelMaxRetries) {
+        // «Авто» и крайний протокол мёртв: молча пробуем следующую ноду. Порядок как в фолбеке —
+        // сначала рвём туннель (иначе запрос за конфигом уйдёт в чёрную дыру), потом запрос.
+        ++m_deadTunnelRetries;
+        m_deadTunnelRetryAt = QDateTime::currentDateTime();
+        m_recoveryChain = true;
+        if (tunnelDown) {
+            m_nvoApiController->connectAfterDeadTunnel();
+        } else {
+            m_connectionUiController->closeConnection();
+            QTimer::singleShot(kStealthRouteRestoreMs, this, [this]() {
+                m_nvoApiController->connectAfterDeadTunnel();
+            });
+        }
+    } else {
+        // Явно выбранная страна либо ноды кончились — честный статус вместо ложного «Подключено».
+        m_recoveryChain = false;
+        if (!tunnelDown) {
+            m_connectionUiController->closeConnection();
+        }
+        m_nvoApiController->reportConnectFail(QStringLiteral("dead_tunnel"));
+        emit m_pageController->showErrorMessage(
+            tr("Соединение установлено, но данные не проходят — вероятно, ваша сеть блокирует VPN. "
+               "Попробуйте другой сервер или другую сеть."));
+    }
+}
+
+// ---- Сторож живости VLESS посреди сессии (12.12.2026). Автомат и его описание — SessionSentinel. ----
+
+// Где сторож работает: настольные сборки со службой (Windows, Linux, macOS) — по умолчанию; сервер может выключить
+// его (session_watch_s = 0) или задать свой интервал проб. macOS с сетевым расширением — только по слову сервера:
+// снятие и подъём туннеля там идут через систему, на устройствах это не проверено. Android и iOS — никогда: на
+// Android живость ведёт служба, на iOS приложение в фоне спит, и сторожить должно не оно.
+bool CoreController::sessionSentinelApplies() const
+{
+#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
+    return false;
+#else
+    const int hint = m_nvoApiController->sessionWatchHintS();
+#if defined(AMNEZIA_DESKTOP)
+    if (hint == 0) {
+        return false;
+    }
+#else
+    if (hint <= 0) {
+        return false;
+    }
+#endif
+    return m_nvoApiController->lastProtocol() == QStringLiteral("vless") && m_nvoApiController->canReconnectSamePath();
+#endif
+}
+
+void CoreController::rearmSessionSentinel()
+{
+    if (!sessionSentinelApplies()) {
+        m_sessionSentinel->disarm();
+        return;
+    }
+    SessionSentinel::Timing timing;
+    const int hint = m_nvoApiController->sessionWatchHintS();
+    if (hint > 0) {
+        timing.idleMs = qBound(15, hint, 3600) * 1000;
+    }
+    m_sessionSentinel->setTiming(timing);
+    m_sessionSentinel->arm();
+}
+
+void CoreController::initSessionSentinel()
+{
+    m_sessionSentinel = new SessionSentinel(this);
+
+    // Шаг 1: проба сквозь туннель. Пока туннель поднимается или меняется, не спрашиваем — сторож подождёт сам.
+    connect(m_sessionSentinel, &SessionSentinel::tunnelProbeWanted, this, [this]() {
+        if (m_connectionUiController->isConnected() && !m_stealthFallbackPending
+                && !m_nvoApiController->serviceSwitching()) {
+            m_nvoApiController->probeTunnel(2, true);
+        }
+    });
+    connect(m_nvoApiController, &NvoApiController::sessionProbeFinished, this, [this](bool alive) {
+        if (alive && m_connectionUiController->isConnected() && !m_stealthFallbackPending
+                && !m_nvoApiController->serviceSwitching()) {
+            m_recoveryChain = false;
+            m_nvoApiController->flushConnectionEvents();   // события могли ждать связи (в том числе tunnel_up после ожидания сети)
+        }
+        m_sessionSentinel->tunnelProbeResult(alive);
+    });
+
+    // Шаг 2: молчание подтверждено. Сети нет вовсе — туннель не трогаем; иначе снимаем его, чтобы проверить связь.
+    connect(m_sessionSentinel, &SessionSentinel::teardownWanted, this, [this]() {
+        if (!m_connectionUiController->isConnected() || m_stealthFallbackPending
+                || m_nvoApiController->serviceSwitching() || !sessionSentinelApplies()) {
+            m_sessionSentinel->disarm();   // туннель уже снимают или меняют без нас
+            return;
+        }
+        if (!deviceHasNetworkLink()) {
+            qInfo() << "Сторож живости: проба сквозь туннель молчит, сетевых интерфейсов с адресом нет — ждём сеть";
+            m_sessionSentinel->noNetwork();
+            return;
+        }
+        qInfo() << "Сторож живости: проба сквозь туннель молчит — снимаем туннель и проверяем связь обычной сетью";
+        m_stealthWatchdog->stop();
+        m_stealthFallbackPending = true;   // состояния от снятия туннеля — не обрыв и не ручное отключение
+        m_connectionUiController->closeConnection();
+    });
+    connect(m_sessionSentinel, &SessionSentinel::directProbeWanted, this, [this]() { startDirectProbeWhenDown(0); });
+    connect(m_nvoApiController, &NvoApiController::directProbeFinished, this, [this](bool online) {
+        if (m_stealthFallbackPending) {
+            m_sessionSentinel->directProbeResult(online);
+        } else {
+            m_sessionSentinel->disarm();   // за это время человек сам начал новое подключение
+        }
+    });
+
+    // Шаг 3: тот же путь поднимается заново. Связи нет — просто возвращаем туннель и ждём; связь есть — путь умер.
+    connect(m_sessionSentinel, &SessionSentinel::raiseWanted, this, [this](bool networkOk) {
+        if (!m_stealthFallbackPending) {
+            m_sessionSentinel->disarm();   // человек сам начал новое подключение — его попытку не перебиваем
+            return;
+        }
+        m_stealthFallbackPending = false;
+        if (!networkOk) {
+            qInfo() << "Сторож живости: связи у устройства нет — возвращаем тот же путь и ждём сеть";
+            m_sentinelRaising = true;
+            m_nvoApiController->reconnectSamePath(false);
+            m_sentinelRaising = false;
+            return;
+        }
+        // Связь есть, а сквозь туннель данные не шли: путь мёртв или завис.
+        m_nvoApiController->reportTunnelDead(QStringLiteral("probe_fail"));
+        m_recoveryChain = true;
+        const QDateTime now = QDateTime::currentDateTime();
+        const bool raisedRecently = m_lastSameRaiseAt.isValid() && m_lastSameRaiseAt.secsTo(now) < kSameRaiseMemorySec;
+        const bool hasWhereToGo = m_nvoApiController->hasNextPath() || m_nvoApiController->selectedServerId() < 0;
+        if (raisedRecently && hasWhereToGo) {
+            qInfo() << "Сторож живости: путь снова замолчал вскоре после подъёма — уходим на запасной";
+            handleDeadTunnel(true);
+            return;
+        }
+        // Первым делом — тот же путь заново: зависшее соединение и перезапуск сервера лечатся этим, а порядок путей,
+        // выбранный сервером, сохраняется. Не заработает — обычная ветка поведёт дальше (запасной путь, другой сервер).
+        qInfo() << "Сторож живости: связь есть, путь молчал — поднимаем его заново";
+        m_lastSameRaiseAt = now;
+        m_sentinelRaising = true;
+        m_nvoApiController->reconnectSamePath(true);
+        m_sentinelRaising = false;
+    });
+}
+
+// Проверка обычной сетью имеет смысл, только когда туннель действительно снят и маршрут вернулся. Снятие идёт
+// не мгновенно (служба останавливает xray и tun2socks), поэтому ждём состояния «отключено», а не фиксированную паузу.
+void CoreController::startDirectProbeWhenDown(int waitedMs)
+{
+    if (!m_stealthFallbackPending) {
+        m_sessionSentinel->disarm();   // человек сам начал новое подключение
+        return;
+    }
+    if (!m_sessionSentinel->switching()) {
+        return;   // сторож уже ушёл из этого шага (срок ожидания вышел) — запоздавший вызов
+    }
+    const bool down = !m_connectionUiController->isConnected() && !m_connectionUiController->isConnectionInProgress();
+    if (!down && waitedMs < kTeardownWaitMaxMs) {
+        QTimer::singleShot(kTeardownPollMs, this, [this, waitedMs]() { startDirectProbeWhenDown(waitedMs + kTeardownPollMs); });
+        return;
+    }
+    if (waitedMs > 0) {
+        // Туннель сняли только что: даём маршруту вернуться на обычную сеть.
+        QTimer::singleShot(kTeardownSettleMs, this, [this]() {
+            if (m_stealthFallbackPending && m_sessionSentinel->switching()) {
+                m_nvoApiController->probeDirect();
+            }
+        });
+        return;
+    }
+    m_nvoApiController->probeDirect();
 }
 
 // Фолбек AWG→VLESS, когда туннель ПОДНЯЛСЯ, но handshake не пришёл (DPI режет UDP).

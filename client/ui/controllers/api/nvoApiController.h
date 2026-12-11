@@ -81,6 +81,10 @@ public:
     int lastConnectServerId() const;            // серверу последнего requestConfig (для фолбека)
     QString lastProtocol() const;               // "amneziawg" | "vless" последнего requestConfig
     int awgWatchdogHintMs() const;              // 07.10.2026: подсказка сервера awg_watchdog_ms из последнего /connect (0 — нет)
+    // 12.12.2026: сторож живости посреди сессии (SessionSentinel; Windows, macOS, Linux)
+    bool sessionProven() const;                 // с последнего нажатия «Подключить» туннель уже проходил пробу (фаза «session»)
+    int sessionWatchHintS() const;              // подсказка сервера session_watch_s из последнего /connect: секунд между пробами; 0 — не сторожить; -1 — нет
+    bool canReconnectSamePath() const;          // есть ли что поднимать заново: VLESS и его конфигурация на руках
 
 public slots:
     void setOnboardingDone();
@@ -109,7 +113,15 @@ public slots:
     // первый и при мёртвом пути показывали «данные не проходят», хотя рядом лежал рабочий.
     bool hasNextPath() const;                   // остался ли у текущего сервера ещё не испробованный путь (на Android — всегда нет)
     void connectViaNextPath();                  // поднять следующий путь того же сервера: без запроса к серверу, через configReady
-    void probeTunnel(int attemptsLeft = 2);     // проба живости туннеля: GET /ping сквозь VPN → сигнал tunnelProbeFinished
+    // Проба живости туннеля: GET /ping сквозь VPN → сигнал tunnelProbeFinished. forSentinel — проба сторожа посреди
+    // сессии: всегда терпеливая (два захода), исход уходит сигналом sessionProbeFinished и на события не влияет.
+    void probeTunnel(int attemptsLeft = 2, bool forSentinel = false);
+    // 12.12.2026, сторож живости. Туннель снят: есть ли у устройства связь обычной сетью → сигнал directProbeFinished.
+    void probeDirect();
+    // Поднять тот же путь заново (без запроса к серверу, через configReady). afterDeath — связь у устройства есть,
+    // а путь молчал: для сервера это переход «с пути на него же», его итог (switch, ok) уйдёт после пробы.
+    // false — связи не было: туннель просто возвращается на место, событий нет.
+    void reconnectSamePath(bool afterDeath);
     // 11.12.2026: события подключения с Windows, macOS, iOS и Linux → POST /connection/event, в том же виде, что шлёт
     // служба Android (§5.7). До этого сервер видел исход подключения только у Android. На Android вызовы ничего не
     // делают: там события шлёт служба, она жива и в фоне.
@@ -164,6 +176,8 @@ signals:
     void loginNotRemembered();                  // вход выполнен, но системное хранилище ключей его не приняло (раз за запуск)
     void errorOccurred(const QString &message);
     void tunnelProbeFinished(bool alive);       // проба туннеля: false = «Подключено», но данные не идут (мёртвый туннель)
+    void sessionProbeFinished(bool alive);      // 12.12.2026: то же для пробы сторожа посреди сессии (probeTunnel(…, true))
+    void directProbeFinished(bool online);      // 12.12.2026: проверка обычной сетью при снятом туннеле (probeDirect)
 
     // Промокод (/promo/redeem): granted → успех; иначе показываем готовый message бэкенда
     // (reason: already_active | code_invalid | code_used | code_empty | email_unverified | disposable).
@@ -304,6 +318,13 @@ private:
     // Память «какой путь этого сервера сработал у человека в прошлый раз» (сутки): с него и начинаем, чтобы перебор
     // не повторялся при каждом подключении. Путь сервера «по умолчанию» (path_hint) в памяти не держим.
     QString m_serverFirstPath;                   // первый путь по мнению сервера в последнем ответе /connect
+    // 12.12.2026, сторож живости посреди сессии: конфигурация, отданная оркестратору последней (её и поднимаем заново),
+    // и момент, когда связь устройства последний раз подтверждена обычной сетью (при снятом туннеле).
+    QString m_lastStartConfig;
+    QString m_lastStartServerName;
+    qint64 m_networkProvenMs = -1;
+    bool networkProvenRecently() const;
+    int m_sessionWatchHintS = -1;
     QString rememberedPath(int serverId) const;
     void rememberPath(int serverId, const QString &path);
     void forgetPath(int serverId);

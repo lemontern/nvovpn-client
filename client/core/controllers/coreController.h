@@ -14,6 +14,7 @@
 #include "ui/controllers/api/subscriptionUiController.h"
 #include "ui/controllers/api/apiNewsUiController.h"
 #include "ui/controllers/api/nvoApiController.h"
+#include "ui/controllers/api/sessionSentinel.h"
 #include "ui/controllers/appSplitTunnelingUiController.h"
 #include "ui/controllers/allowedDnsUiController.h"
 #include "ui/controllers/connectionUiController.h"
@@ -249,6 +250,22 @@ private:
     QDateTime m_deadTunnelRetryAt;   // когда меняли ноду последний раз (через 5 мин счётчик забывается)
     void startStealthFallback();
     void startPathFallback();   // 11.12.2026: VLESS «подключён», данные не идут — следующий путь того же сервера
+    // Туннель «подключён», а данные не идут: следующий путь, следующий сервер («Авто») либо честный статус.
+    // tunnelDown — туннель уже снят (его снял сторож живости, чтобы проверить сеть): снимать и ждать маршрут не нужно.
+    void handleDeadTunnel(bool tunnelDown);
+
+    // 12.12.2026: сторож живости VLESS посреди сессии (Windows, macOS, Linux; автомат — SessionSentinel).
+    SessionSentinel* m_sessionSentinel = nullptr;
+    // Идёт восстановление после смерти пути при живой сети: тот же путь заново → запасные пути → следующий сервер.
+    // Пока оно идёт, каждую неудачную пробу судит обычная ветка мёртвого туннеля (сеть только что проверена),
+    // а не сторож.
+    bool m_recoveryChain = false;
+    bool m_sentinelRaising = false;   // configReady сейчас вызван самим сторожем (подъём того же пути)
+    QDateTime m_lastSameRaiseAt;      // когда тот же путь последний раз поднимали заново после его смерти
+    void initSessionSentinel();
+    bool sessionSentinelApplies() const;
+    void rearmSessionSentinel();
+    void startDirectProbeWhenDown(int waitedMs);
 
 };
 

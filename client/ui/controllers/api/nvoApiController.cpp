@@ -166,6 +166,10 @@ namespace
     // В ускоренном круге нейтральную цель спрашиваем, только если API не ответил за это время (или уже отказал):
     // на рабочем пути API отвечает быстрее, и к постороннему адресу приложение по-прежнему не ходит вовсе.
     constexpr int kQuickNeutralDelayMs = 1200;
+    // 12.12.2026, сторож живости посреди сессии: срок проверки обычной сетью при снятом туннеле и время, в течение
+    // которого её удачный исход считается свежим («сеть у устройства есть» — пробы запасных путей идут ускоренно).
+    constexpr int kDirectProbeTimeoutMs = 4000;
+    constexpr qint64 kNetworkProvenTtlMs = 90000;
     // Память удачного запасного пути сервера. Сутки — потом снова пробуем порядок сервера: сети и блокировки меняются.
     constexpr qint64 kGoodPathTtlSec = 24 * 3600;
     QString goodPathKey(int serverId) { return QStringLiteral("Conf/nvoGoodPath/%1").arg(serverId); }
@@ -308,6 +312,8 @@ bool NvoApiController::lastConnectViaStealth() const { return m_lastConnectViaSt
 int NvoApiController::lastConnectServerId() const { return m_lastConnectServerId; }
 QString NvoApiController::lastProtocol() const { return m_lastProtocol; }
 int NvoApiController::awgWatchdogHintMs() const { return m_awgWatchdogHintMs; }
+bool NvoApiController::sessionProven() const { return m_sessionProven; }
+int NvoApiController::sessionWatchHintS() const { return m_sessionWatchHintS; }
 QString NvoApiController::userName() const { return m_userName; }
 QString NvoApiController::userEmail() const { return m_userEmail; }
 bool NvoApiController::hasSubscription() const { return m_hasSubscription; }
@@ -555,6 +561,8 @@ void NvoApiController::connectViaNextPath()
     m_nam->clearConnectionCache();
     qInfo() << "NvoApiController: запасной путь того же сервера:" << m_switchFromPath << "→" << m_currentPath
             << "сервер" << m_lastConnectServerId << "переход" << m_pathSwitches;
+    m_lastStartConfig = next.second;
+    m_lastStartServerName = m_pathServerName;
     emit configReady(next.second, m_lastConnectServerId, m_pathServerName, QString(), QString());
 #endif
 }
@@ -761,7 +769,7 @@ void NvoApiController::publishServiceExtras(const QJsonObject &root, int serverI
 // нейтральный адрес — туннель жив, а недоступность API сквозь него уйдёт на сервер пометкой в tunnel_up.
 // Ускоренный круг (есть запасные пути того же сервера, см. hasNextPath): одна попытка, 5 с на всё; нейтральную
 // цель спрашиваем, только если API не ответил за 1,2 с или уже отказал.
-void NvoApiController::probeTunnel(int attemptsLeft)
+void NvoApiController::probeTunnel(int attemptsLeft, bool forSentinel)
 {
     // 17.09.2026: на iOS проба уходила МИМО туннеля — по keep-alive соединению, открытому запросом /connect
     // ещё до подъёма VPN: все 8 проб пяти пользователей iOS 1.0.2 пришли на сервер с адреса самого клиента,
@@ -771,10 +779,13 @@ void NvoApiController::probeTunnel(int attemptsLeft)
     // 11.12.2026: у сервера есть ещё не испробованные пути (не Android) — круг один и таймаут короче. Только при
     // первичном подключении: сеть заведомо есть (мы только что получили конфигурацию), и путь, не давший данных
     // сразу после подъёма, скорее всего перекрыт. Посреди сессии молчание чаще значит пропавшую сеть устройства —
-    // там проба остаётся терпеливой, в два захода.
-    const bool quick = (attemptsLeft > 1) && !m_sessionProven && hasNextPath();
+    // там проба остаётся терпеливой, в два захода. 12.12.2026: исключение — связь устройства только что подтверждена
+    // обычной сетью (сторож живости снял туннель и проверил, см. probeDirect): тогда молчание пути — это молчание пути,
+    // и запасные пути перебираются так же быстро, как при первичном подключении. Проба самого сторожа всегда терпеливая.
+    const bool quick = !forSentinel && (attemptsLeft > 1) && hasNextPath()
+            && (!m_sessionProven || networkProvenRecently());
     const bool lastAttempt = quick || (attemptsLeft <= 1);
-    if (attemptsLeft > 1) {
+    if (attemptsLeft > 1 && !forSentinel) {
         m_probeApiFailed = false;   // начался новый круг проб
     }
     const int timeoutMs = quick ? kQuickProbeTimeoutMs : kProbeTimeoutMs;
@@ -787,7 +798,15 @@ void NvoApiController::probeTunnel(int attemptsLeft)
     };
     const auto round = std::make_shared<Round>();
     round->pending = lastAttempt ? 2 : 1;
-    const auto answer = [this, round, attemptsLeft, lastAttempt, quick](bool ok, bool fromApi) {
+    // Исход пробы сторожа уходит своим сигналом и состояния событий (m_probeApiFailed) не касается.
+    const auto finish = [this, forSentinel](bool alive) {
+        if (forSentinel) {
+            emit sessionProbeFinished(alive);
+        } else {
+            emit tunnelProbeFinished(alive);
+        }
+    };
+    const auto answer = [this, round, attemptsLeft, lastAttempt, quick, forSentinel, finish](bool ok, bool fromApi) {
         --round->pending;
         if (fromApi && !ok) {
             round->apiFailed = true;
@@ -800,8 +819,10 @@ void NvoApiController::probeTunnel(int attemptsLeft)
             // Ответила нейтральная цель. На второй попытке обычного круга первая проба API уже не удалась — помечаем.
             // В ускоренном круге помечаем, только если API к этому мигу уже отказал: нейтральная цель могла
             // ответить раньше ещё не истёкшего запроса к API.
-            m_probeApiFailed = !fromApi && (!quick || round->apiFailed);
-            emit tunnelProbeFinished(true);
+            if (!forSentinel) {
+                m_probeApiFailed = !fromApi && (!quick || round->apiFailed);
+            }
+            finish(true);
             return;
         }
         if (round->pending > 0) {
@@ -810,10 +831,10 @@ void NvoApiController::probeTunnel(int attemptsLeft)
         round->settled = true;
         if (!lastAttempt) {
             // Один ретрай — чтобы кратковременный сетевой блип не сорвал рабочий туннель.
-            QTimer::singleShot(1500, this, [this, attemptsLeft]() { probeTunnel(attemptsLeft - 1); });
+            QTimer::singleShot(1500, this, [this, attemptsLeft, forSentinel]() { probeTunnel(attemptsLeft - 1, forSentinel); });
             return;
         }
-        emit tunnelProbeFinished(false);
+        finish(false);
     };
 
     // Подпись приложения в запросе к API — та же, что у остальных запросов (makeRequest): по ней сервер узнаёт
@@ -853,6 +874,99 @@ void NvoApiController::probeTunnel(int attemptsLeft)
     } else if (lastAttempt) {
         sendNeutral();
     }
+}
+
+// ---- Сторож живости посреди сессии (12.12.2026; SessionSentinel, оркестратор — CoreController) ----
+
+bool NvoApiController::networkProvenRecently() const
+{
+    return m_networkProvenMs >= 0 && (m_eventClock.elapsed() - m_networkProvenMs) < kNetworkProvenTtlMs;
+}
+
+// Шаг 2 сторожа: туннель снят, маршрут вернулся на обычную сеть. Есть ли у устройства связь? Спрашиваем сразу все
+// адреса API и нейтральную цель. Любой ответ сервера, даже с ошибкой HTTP, значит, что связь есть; «связи нет» —
+// только если ни один адрес не ответил вовсе. Запрос помечен ?direct=1: он приходит с адреса самого клиента,
+// и в журнале доступа его не спутать с пробой сквозь туннель (?probe=1, адрес выхода сервера).
+void NvoApiController::probeDirect()
+{
+    m_nam->clearConnectionCache();   // соединения, открытые сквозь снятый туннель, мертвы
+    struct Round {
+        int pending = 0;
+        bool settled = false;
+    };
+    const auto round = std::make_shared<Round>();
+    const auto answer = [this, round](bool reached) {
+        --round->pending;
+        if (round->settled) {
+            return;
+        }
+        if (reached) {
+            round->settled = true;
+            m_networkProvenMs = m_eventClock.elapsed();
+            emit directProbeFinished(true);
+        } else if (round->pending <= 0) {
+            round->settled = true;
+            m_networkProvenMs = -1;
+            emit directProbeFinished(false);
+        }
+    };
+
+    QList<QNetworkRequest> requests;
+    for (int i = 0; i < API_BASE_COUNT; ++i) {
+        QNetworkRequest req(QUrl(QString::fromLatin1(API_BASES[i]) + QStringLiteral("/ping?direct=1")));
+        req.setRawHeader(QByteArrayLiteral("User-Agent"), clientUserAgent());
+        requests.append(req);
+    }
+    requests.append(QNetworkRequest { QUrl(QString::fromLatin1(kNeutralProbeUrl)) });   // без подписи приложения
+    round->pending = requests.size();
+    for (QNetworkRequest &req : requests) {
+        req.setTransferTimeout(std::chrono::milliseconds(kDirectProbeTimeoutMs));
+        req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+        req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+        QNetworkReply *reply = m_nam->get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, answer]() {
+            reply->deleteLater();
+            answer(!isConnectivityError(reply));
+        });
+    }
+}
+
+bool NvoApiController::canReconnectSamePath() const
+{
+#if defined(Q_OS_ANDROID)
+    return false;   // на Android и живость, и пути ведёт служба
+#else
+    return m_lastProtocol == QStringLiteral("vless") && m_lastConnectServerId >= 0 && !m_lastStartConfig.isEmpty();
+#endif
+}
+
+void NvoApiController::reconnectSamePath(bool afterDeath)
+{
+#if defined(Q_OS_ANDROID)
+    Q_UNUSED(afterDeath)
+#else
+    if (!canReconnectSamePath()) {
+        return;
+    }
+    if (afterDeath) {
+        // Связь у устройства есть, а путь молчал. Поднимаем его заново: зависшее соединение, перезапуск сервера. Серверу
+        // это переход «с пути на него же»: заработает — switch ok; нет — следующие пути продолжат ту же цепочку.
+        if (m_chainFromPath.isEmpty()) {
+            m_chainFromPath = m_currentPath;
+            m_chainReason = m_lastDeadReason.isEmpty() ? QStringLiteral("probe_fail") : m_lastDeadReason;
+            m_chainPhase = eventPhase();
+        }
+        m_switchFromPath = m_chainFromPath;
+        m_switchReason = m_chainReason;
+        m_switchPhase = m_chainPhase;
+        m_switchStartMs = m_eventClock.elapsed();
+        m_lastDeadReason.clear();
+    }
+    m_nam->clearConnectionCache();   // прежние соединения ушли в снятый туннель
+    qInfo() << "NvoApiController: тот же путь поднимается заново:" << m_currentPath << "сервер" << m_lastConnectServerId
+            << (afterDeath ? "(путь молчал при живой сети)" : "(ждём сеть устройства)");
+    emit configReady(m_lastStartConfig, m_lastConnectServerId, m_lastStartServerName, QString(), QString());
+#endif
 }
 
 // ---- События подключения (11.12.2026): Windows, macOS, iOS, Linux. Имена событий и полей — как у службы Android. ----
@@ -1895,6 +2009,11 @@ void NvoApiController::requestConfig(int serverId, const QString &protocol)
             }
         }
 #endif
+        // 12.12.2026: что отдали оркестратору — то сторож живости и поднимет заново, если путь замолчит посреди сессии.
+        m_lastStartConfig = startConfig;
+        m_lastStartServerName = server.value(QStringLiteral("name")).toString();
+        m_sessionWatchHintS = root.contains(QStringLiteral("session_watch_s"))
+                ? qBound(0, root.value(QStringLiteral("session_watch_s")).toInt(0), 3600) : -1;
         emit configReady(startConfig, serverId, server.value(QStringLiteral("name")).toString(),
                          root.value(QStringLiteral("vpn_key")).toString(),
                          root.value(QStringLiteral("awg_ip")).toString());
