@@ -248,6 +248,7 @@ private:
     int m_deadTunnelRetries = 0;
     QDateTime m_deadTunnelRetryAt;   // когда меняли ноду последний раз (через 5 мин счётчик забывается)
     void startStealthFallback();
+    void startPathFallback();   // 11.12.2026: VLESS «подключён», данные не идут — следующий путь того же сервера
 
 };
 

@@ -347,6 +347,12 @@ void CoreController::initControllers()
             startStealthFallback();
             return;
         }
+        if (m_nvoApiController->hasNextPath()) {
+            // 11.12.2026: VLESS «подключён», а данные не идут, и у этого же сервера есть ещё пути (через CDN, через
+            // российские входы). Пробуем их раньше, чем менять сервер или показывать ошибку. На Android это делает служба.
+            startPathFallback();
+            return;
+        }
         // Прошлая карусель нод была давно — начинаем счёт заново (сети меняются).
         if (m_deadTunnelRetryAt.isValid()
                 && m_deadTunnelRetryAt.secsTo(QDateTime::currentDateTime()) > kDeadTunnelForgetSec) {
@@ -432,6 +438,29 @@ void CoreController::startStealthFallback()
         }
         m_stealthFallbackPending = false;
         m_nvoApiController->connectViaStealthFallback();
+    });
+}
+
+// Следующий путь того же сервера (11.12.2026; Windows, macOS, iOS, Linux). Порядок тот же, что у ухода с awg:
+// сначала снимаем мёртвый туннель и ждём, пока система вернёт маршрут, потом поднимаем новый путь. Запроса к серверу
+// нет — конфигурация пути уже лежит в ответе /connect, NvoApiController отдаст её тем же сигналом configReady.
+void CoreController::startPathFallback()
+{
+    if (m_stealthFallbackPending) {
+        return;
+    }
+    m_stealthWatchdog->stop();
+    m_stealthFallbackPending = true;   // состояния от снятия туннеля — не обрыв и не повод для второго перехода
+
+    m_connectionUiController->closeConnection();
+
+    QTimer::singleShot(kStealthRouteRestoreMs, this, [this]() {
+        // За паузу человек мог сам нажать «Подключить» (пришёл новый конфиг, флаг сброшен) — его попытку не перебиваем.
+        if (!m_stealthFallbackPending) {
+            return;
+        }
+        m_stealthFallbackPending = false;
+        m_nvoApiController->connectViaNextPath();
     });
 }
 

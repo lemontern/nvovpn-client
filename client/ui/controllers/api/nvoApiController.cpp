@@ -156,6 +156,19 @@ namespace
     // подписи приложения, ответ — пустой 204. Адрес уходит и службе Android (ping_urls), у неё проба без заголовков.
     constexpr char kNeutralProbeUrl[] = "https://www.gstatic.com/generate_204";
     QString preferCdnKey(int serverId) { return QStringLiteral("Conf/nvoPreferCdn/%1").arg(serverId); }
+    // 11.12.2026: предел переходов на запасной путь с одного нажатия «Подключить» — защита от бесконечной карусели,
+    // если сеть ломает пути по очереди. Служба Android держит свой предел (три полных круга по кандидатам).
+    constexpr int kPathSwitchMax = 12;
+    // Пока у сервера есть ещё не испробованные пути, мёртвый путь незачем ждать 13 с: один круг пробы на 5 с.
+    // Ошибочное «мёртв» здесь стоит одного перехода на соседний путь; последнему пути достаётся обычная терпеливая проба.
+    constexpr int kQuickProbeTimeoutMs = 5000;
+    constexpr int kProbeTimeoutMs = 6000;
+    // В ускоренном круге нейтральную цель спрашиваем, только если API не ответил за это время (или уже отказал):
+    // на рабочем пути API отвечает быстрее, и к постороннему адресу приложение по-прежнему не ходит вовсе.
+    constexpr int kQuickNeutralDelayMs = 1200;
+    // Память удачного запасного пути сервера. Сутки — потом снова пробуем порядок сервера: сети и блокировки меняются.
+    constexpr qint64 kGoodPathTtlSec = 24 * 3600;
+    QString goodPathKey(int serverId) { return QStringLiteral("Conf/nvoGoodPath/%1").arg(serverId); }
 
     int httpStatus(QNetworkReply *reply)
     {
@@ -433,7 +446,117 @@ void NvoApiController::connectAfterDeadTunnel()
     m_inFailover = true;
     // Пакеты keep-alive-соединений успели уйти в мёртвый туннель — пул сбрасываем.
     m_nam->clearConnectionCache();
+    resetPathChain();   // дальше другой сервер: цепочка путей прежнего к нему не относится
     tryNextFailover();
+}
+
+// ---- Запасные пути одного сервера (11.12.2026; Windows, macOS, iOS, Linux) ----
+// Оркестратор зовёт hasNextPath() / connectViaNextPath(), когда VLESS «подключён», а проба сквозь туннель не прошла.
+// Порядок путей — как прислал сервер; путь, на котором стоим, и уже испробованные в этой цепочке пропускаем.
+// После удачного перехода список испробованных очищается: если рабочий путь позже умрёт, остальные получат новую попытку.
+
+int NvoApiController::nextPathIndex() const
+{
+    if (m_lastProtocol != QStringLiteral("vless") || m_lastConnectServerId < 0 || m_pathSwitches >= kPathSwitchMax) {
+        return -1;
+    }
+    for (int i = 0; i < m_pathCandidates.size(); ++i) {
+        const QString &path = m_pathCandidates.at(i).first;
+        if (path != m_currentPath && !m_pathTried.contains(path)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool NvoApiController::hasNextPath() const
+{
+#if defined(Q_OS_ANDROID)
+    return false;   // на Android пути перебирает служба (AmneziaVpnService.switchTo), она жива и в фоне
+#else
+    return nextPathIndex() >= 0;
+#endif
+}
+
+void NvoApiController::resetPathChain()
+{
+    m_pathTried.clear();
+    m_chainFromPath.clear();
+    m_chainReason.clear();
+    m_chainPhase.clear();
+}
+
+// Память удачного пути: «<время, с>|<путь>». Время не обновляем, пока путь тот же, — через сутки порядок сервера
+// получает новую попытку, даже если запомненный путь всё это время работал.
+QString NvoApiController::rememberedPath(int serverId) const
+{
+    if (serverId < 0) {
+        return QString();
+    }
+    const QString raw = m_settings->value(goodPathKey(serverId)).toString();
+    const int sep = raw.indexOf(QLatin1Char('|'));
+    if (sep <= 0) {
+        return QString();
+    }
+    const qint64 ts = raw.left(sep).toLongLong();
+    const QString path = raw.mid(sep + 1);
+    const qint64 age = QDateTime::currentSecsSinceEpoch() - ts;
+    if (ts <= 0 || age < 0 || age >= kGoodPathTtlSec || path.isEmpty() || path.size() > 20) {
+        return QString();
+    }
+    return path;
+}
+
+void NvoApiController::rememberPath(int serverId, const QString &path)
+{
+    if (serverId < 0 || path.isEmpty() || rememberedPath(serverId) == path) {
+        return;
+    }
+    m_settings->setValue(goodPathKey(serverId),
+                         QStringLiteral("%1|%2").arg(QDateTime::currentSecsSinceEpoch()).arg(path));
+}
+
+void NvoApiController::forgetPath(int serverId)
+{
+    // Лишний раз хранилище не трогаем: remove() пишет на диск, а зовут нас при каждом удачном подключении.
+    if (serverId >= 0 && !m_settings->value(goodPathKey(serverId)).toString().isEmpty()) {
+        m_settings->remove(goodPathKey(serverId));
+    }
+}
+
+void NvoApiController::connectViaNextPath()
+{
+#if !defined(Q_OS_ANDROID)
+    const int idx = nextPathIndex();
+    if (idx < 0) {
+        return;
+    }
+    const QPair<QString, QString> next = m_pathCandidates.at(idx);
+    if (m_chainFromPath.isEmpty()) {
+        // Цепочка начинается здесь: рабочий либо первый VLESS-путь умер сам (иначе её начал бы неудачный уход с awg).
+        m_chainFromPath = m_currentPath;
+        m_chainReason = m_lastDeadReason.isEmpty() ? QStringLiteral("probe_fail") : m_lastDeadReason;
+        m_chainPhase = eventPhase();
+    }
+    m_switchFromPath = m_chainFromPath;
+    m_switchReason = m_chainReason;
+    m_switchPhase = m_chainPhase;
+    m_switchStartMs = m_eventClock.elapsed();
+    m_lastDeadReason.clear();
+    if (!m_pathTried.contains(m_currentPath)) {
+        m_pathTried.append(m_currentPath);
+    }
+    if (rememberedPath(m_lastConnectServerId) == m_currentPath) {
+        forgetPath(m_lastConnectServerId);   // запомненный путь больше не работает
+    }
+    ++m_pathSwitches;
+    m_currentPath = next.first;
+    // Keep-alive соединения ушли в мёртвый туннель — следующий запрос к API (события, проба) должен открыть новое.
+    m_nam->clearConnectionCache();
+    qInfo() << "NvoApiController: запасной путь того же сервера:" << m_switchFromPath << "→" << m_currentPath
+            << "сервер" << m_lastConnectServerId << "переход" << m_pathSwitches;
+    emit configReady(next.second, m_lastConnectServerId, m_pathServerName, QString(), QString());
+#endif
 }
 
 // Адаптивный выбор протокола для сервера: «Всегда Stealth» (2) — всегда VLESS; «Авто» (1) — VLESS,
@@ -591,6 +714,15 @@ void NvoApiController::publishServiceExtras(const QJsonObject &root, int serverI
         });
     }
 
+#if !defined(Q_OS_ANDROID)
+    // Запасные пути этого сервера для платформ без службы: новый ответ сервера — новый список и новая цепочка.
+    // У ответа с AmneziaWG список не храним: уход с awg идёт через сервер (connectViaStealthFallback), он пришлёт свой.
+    m_pathCandidates = (actualProto == QStringLiteral("vless")) ? raw : QList<QPair<QString, QString>>();
+    m_pathServerName = serverName;
+    m_serverFirstPath = currentPath;
+    m_pathTried.clear();
+#endif
+
     QJsonArray candidates;
     for (const auto &pair : raw) {
         const QString cfg = vlessUriToServiceConfig(pair.second, serverName);
@@ -627,6 +759,8 @@ void NvoApiController::publishServiceExtras(const QJsonObject &root, int serverI
 // Первая попытка — только API (в обычном случае к постороннему адресу не ходим вовсе). Если она не удалась,
 // вторая попытка спрашивает API и нейтральный адрес одновременно: время до вердикта не растёт. Ответил только
 // нейтральный адрес — туннель жив, а недоступность API сквозь него уйдёт на сервер пометкой в tunnel_up.
+// Ускоренный круг (есть запасные пути того же сервера, см. hasNextPath): одна попытка, 5 с на всё; нейтральную
+// цель спрашиваем, только если API не ответил за 1,2 с или уже отказал.
 void NvoApiController::probeTunnel(int attemptsLeft)
 {
     // 17.09.2026: на iOS проба уходила МИМО туннеля — по keep-alive соединению, открытому запросом /connect
@@ -634,26 +768,39 @@ void NvoApiController::probeTunnel(int attemptsLeft)
     // а не с выхода ноды (у Android — с выхода). Такая проба «жива» и при мёртвом туннеле.
     // Пул сбрасываем — новое соединение идёт уже через VPN.
     m_nam->clearConnectionCache();
-    const bool lastAttempt = (attemptsLeft <= 1);
-    if (!lastAttempt) {
+    // 11.12.2026: у сервера есть ещё не испробованные пути (не Android) — круг один и таймаут короче. Только при
+    // первичном подключении: сеть заведомо есть (мы только что получили конфигурацию), и путь, не давший данных
+    // сразу после подъёма, скорее всего перекрыт. Посреди сессии молчание чаще значит пропавшую сеть устройства —
+    // там проба остаётся терпеливой, в два захода.
+    const bool quick = (attemptsLeft > 1) && !m_sessionProven && hasNextPath();
+    const bool lastAttempt = quick || (attemptsLeft <= 1);
+    if (attemptsLeft > 1) {
         m_probeApiFailed = false;   // начался новый круг проб
     }
+    const int timeoutMs = quick ? kQuickProbeTimeoutMs : kProbeTimeoutMs;
 
     struct Round {
         int pending = 0;
         bool settled = false;
+        bool apiFailed = false;
+        bool neutralSent = false;
     };
     const auto round = std::make_shared<Round>();
     round->pending = lastAttempt ? 2 : 1;
-    const auto answer = [this, round, attemptsLeft, lastAttempt](bool ok, bool fromApi) {
+    const auto answer = [this, round, attemptsLeft, lastAttempt, quick](bool ok, bool fromApi) {
         --round->pending;
+        if (fromApi && !ok) {
+            round->apiFailed = true;
+        }
         if (round->settled) {
             return;   // вердикт уже вынесен по ответу другой цели
         }
         if (ok) {
             round->settled = true;
-            // Сюда с нейтральной целью попадаем только на второй попытке, то есть первая проба API уже не удалась.
-            m_probeApiFailed = !fromApi;
+            // Ответила нейтральная цель. На второй попытке обычного круга первая проба API уже не удалась — помечаем.
+            // В ускоренном круге помечаем, только если API к этому мигу уже отказал: нейтральная цель могла
+            // ответить раньше ещё не истёкшего запроса к API.
+            m_probeApiFailed = !fromApi && (!quick || round->apiFailed);
             emit tunnelProbeFinished(true);
             return;
         }
@@ -672,17 +819,16 @@ void NvoApiController::probeTunnel(int attemptsLeft)
     // Подпись приложения в запросе к API — та же, что у остальных запросов (makeRequest): по ней сервер узнаёт
     // пробу сквозь туннель среди запросов с адреса выхода.
     QNetworkRequest req = makeRequest(QStringLiteral("/ping?probe=1"), false);
-    req.setTransferTimeout(std::chrono::milliseconds(6000));
-    QNetworkReply *reply = m_nam->get(req);
-    connect(reply, &QNetworkReply::finished, this, [reply, answer]() {
-        reply->deleteLater();
-        answer(reply->error() == QNetworkReply::NoError, true);
-    });
-
-    if (lastAttempt) {
-        // Нейтральная цель: ни токена, ни подписи приложения, ни куки — обычный запрос пустой страницы.
+    req.setTransferTimeout(std::chrono::milliseconds(timeoutMs));
+    // Нейтральная цель: ни токена, ни подписи приложения, ни куки — обычный запрос пустой страницы.
+    const int neutralTimeoutMs = quick ? (kQuickProbeTimeoutMs - kQuickNeutralDelayMs) : timeoutMs;
+    const auto sendNeutral = [this, round, answer, neutralTimeoutMs]() {
+        if (round->neutralSent || round->settled) {
+            return;
+        }
+        round->neutralSent = true;
         QNetworkRequest neutral { QUrl(QString::fromLatin1(kNeutralProbeUrl)) };
-        neutral.setTransferTimeout(std::chrono::milliseconds(6000));
+        neutral.setTransferTimeout(std::chrono::milliseconds(neutralTimeoutMs));
         neutral.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
         neutral.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
         QNetworkReply *neutralReply = m_nam->get(neutral);
@@ -690,6 +836,22 @@ void NvoApiController::probeTunnel(int attemptsLeft)
             neutralReply->deleteLater();
             answer(neutralReply->error() == QNetworkReply::NoError, false);
         });
+    };
+
+    QNetworkReply *reply = m_nam->get(req);
+    connect(reply, &QNetworkReply::finished, this, [reply, answer, sendNeutral, lastAttempt]() {
+        reply->deleteLater();
+        const bool ok = (reply->error() == QNetworkReply::NoError);
+        if (!ok && lastAttempt) {
+            sendNeutral();   // API отказал раньше срока — нейтральную цель спрашиваем сразу, не дожидаясь таймера
+        }
+        answer(ok, true);
+    });
+
+    if (quick) {
+        QTimer::singleShot(kQuickNeutralDelayMs, this, sendNeutral);
+    } else if (lastAttempt) {
+        sendNeutral();
     }
 }
 
@@ -746,6 +908,35 @@ bool NvoApiController::finishSwitch(bool ok)
         fields.insert(QStringLiteral("server_id"), m_lastConnectServerId);
     }
     queueConnectionEvent(QStringLiteral("switch"), fields);
+    if (ok) {
+        // Запасной путь заработал: цепочка закрыта. Остальным путям — новая попытка, если и он когда-нибудь умрёт.
+        // Прямой путь в этой цепочке пробовали, а заработал путь через CDN — запоминаем за сервером, что прямой
+        // здесь не работает (как служба Android): следующее подключение пойдёт сразу по VLESS, без ожидания AmneziaWG.
+        if (m_lastConnectServerId >= 0) {
+            if (m_currentPath.startsWith(QStringLiteral("vless-cdn"))
+                    && m_pathTried.contains(QStringLiteral("vless-direct"))) {
+                m_settings->setValue(preferCdnKey(m_lastConnectServerId), QDateTime::currentSecsSinceEpoch());
+            }
+            // Сработал не первый путь сервера — в следующий раз начнём с него; сработал первый — память не нужна.
+            // Запоминаем только по итогам первичного подключения: путь, умерший посреди сессии, мог умереть из-за
+            // пропавшей сети устройства, и на сутки менять из-за этого порядок путей нельзя.
+            bool known = false;
+            for (const auto &c : m_pathCandidates) {
+                known = known || (c.first == m_currentPath);
+            }
+            if (m_currentPath == m_serverFirstPath || !known) {
+                forgetPath(m_lastConnectServerId);
+            } else if (m_switchPhase == QStringLiteral("connect")) {
+                rememberPath(m_lastConnectServerId, m_currentPath);
+            }
+        }
+        resetPathChain();
+    } else if (m_chainFromPath.isEmpty()) {
+        // Запасной путь не заработал. Если у сервера есть ещё пути, их переходы пойдут от того же начала цепочки.
+        m_chainFromPath = m_switchFromPath;
+        m_chainReason = m_switchReason;
+        m_chainPhase = m_switchPhase;
+    }
     m_switchFromPath.clear();
     m_switchReason.clear();
     m_switchPhase.clear();
@@ -822,6 +1013,11 @@ void NvoApiController::flushConnectionEvents()
             fields.insert(QStringLiteral("reason"), QStringLiteral("api_probe_fail"));
         }
         queueConnectionEvent(QStringLiteral("tunnel_up"), fields);
+#if !defined(Q_OS_ANDROID)
+        if (m_lastProtocol == QStringLiteral("vless") && m_currentPath == m_serverFirstPath) {
+            forgetPath(m_lastConnectServerId);   // первый путь сервера у этого человека работает — память запасного не нужна
+        }
+#endif
     }
     m_pendingUpMs = -1;
     m_sessionProven = true;   // дальше всё, что случится с этим подключением, — фаза «session»
@@ -919,6 +1115,8 @@ void NvoApiController::connectToSelected()
     m_tunnelStartMs = -1;
     m_pendingUpMs = -1;
     m_sessionProven = false;   // с этого нажатия туннель ещё не доказал, что несёт данные: фаза «connect»
+    resetPathChain();
+    m_pathSwitches = 0;
     // Протокол выбирает protoForServer(): «Всегда Stealth» — VLESS; «Авто» — VLESS, если awg на
     // сервере недавно провалился, иначе awg (фолбек по таймауту); «Выкл» — только awg.
     if (m_selectedServerId >= 0) {
@@ -1681,7 +1879,23 @@ void NvoApiController::requestConfig(int serverId, const QString &protocol)
         // §5.7: кандидаты failover + параметры живости для службы — до configReady (import → start службы).
         m_serviceSwitching = false;
         publishServiceExtras(root, serverId, actualProto, server.value(QStringLiteral("name")).toString());
-        emit configReady(config, serverId, server.value(QStringLiteral("name")).toString(),
+        QString startConfig = config;
+#if !defined(Q_OS_ANDROID)
+        // Путь, который у этого человека сработал на этом сервере в прошлый раз (см. rememberPath), пробуем первым.
+        // Не сработает — перебор пойдёт по порядку сервера, начиная с его первого пути.
+        const QString remembered = (m_lastProtocol == QStringLiteral("vless")) ? rememberedPath(serverId) : QString();
+        if (!remembered.isEmpty() && remembered != m_currentPath) {
+            for (const auto &c : m_pathCandidates) {
+                if (c.first == remembered) {
+                    startConfig = c.second;
+                    m_currentPath = remembered;
+                    qInfo() << "NvoApiController: начинаем с пути, который сработал в прошлый раз:" << remembered;
+                    break;
+                }
+            }
+        }
+#endif
+        emit configReady(startConfig, serverId, server.value(QStringLiteral("name")).toString(),
                          root.value(QStringLiteral("vpn_key")).toString(),
                          root.value(QStringLiteral("awg_ip")).toString());
     });

@@ -104,6 +104,11 @@ public slots:
     void setStealthMode(int mode);              // сохранить режим маскировки (0/1/2)
     void connectViaStealthFallback();           // повторить последний сервер по VLESS (вызывает оркестратор при таймауте AWG)
     void connectAfterDeadTunnel();              // «Авто»: туннель встал, но данные не идут — следующая нода из очереди
+    // 11.12.2026: запасные пути ОДНОГО сервера на Windows, macOS, iOS и Linux. Сервер отдаёт в candidates[] все пути
+    // (прямой, через CDN, через российские входы). Служба Android перебирает их сама; остальные платформы брали только
+    // первый и при мёртвом пути показывали «данные не проходят», хотя рядом лежал рабочий.
+    bool hasNextPath() const;                   // остался ли у текущего сервера ещё не испробованный путь (на Android — всегда нет)
+    void connectViaNextPath();                  // поднять следующий путь того же сервера: без запроса к серверу, через configReady
     void probeTunnel(int attemptsLeft = 2);     // проба живости туннеля: GET /ping сквозь VPN → сигнал tunnelProbeFinished
     // 11.12.2026: события подключения с Windows, macOS, iOS и Linux → POST /connection/event, в том же виде, что шлёт
     // служба Android (§5.7). До этого сервер видел исход подключения только у Android. На Android вызовы ничего не
@@ -282,6 +287,26 @@ private:
     QString m_currentPath = QStringLiteral("awg"); // путь текущей попытки: awg | vless | vless-direct | vless-cdn | подсказка сервера
     QString m_switchFromPath;                    // идёт переход с этого пути на запасной (пусто — перехода нет)
     qint64 m_switchStartMs = -1;
+
+    // Запасные пути одного сервера (11.12.2026, не Android): список из последнего ответа /connect и то, что из него
+    // в этой цепочке уже поднимали. Цепочка — от первого неудачного пути до рабочего либо до конца списка.
+    int nextPathIndex() const;
+    void resetPathChain();
+    QList<QPair<QString, QString>> m_pathCandidates; // (путь, vless://) в порядке сервера
+    QStringList m_pathTried;                     // пути, которые в этой цепочке уже поднимали
+    int m_pathSwitches = 0;                      // переходов на запасной путь с последнего нажатия «Подключить»
+    QString m_pathServerName;                    // имя сервера для configReady запасного пути
+    // С какого пути цепочка началась: он идёт в поле proto каждого её switch (так же считает служба Android:
+    // «ушли с awg, пробовали vless-direct — нет, vless-cdn — да»), причина и фаза — тоже от начала цепочки.
+    QString m_chainFromPath;
+    QString m_chainReason;
+    QString m_chainPhase;
+    // Память «какой путь этого сервера сработал у человека в прошлый раз» (сутки): с него и начинаем, чтобы перебор
+    // не повторялся при каждом подключении. Путь сервера «по умолчанию» (path_hint) в памяти не держим.
+    QString m_serverFirstPath;                   // первый путь по мнению сервера в последнем ответе /connect
+    QString rememberedPath(int serverId) const;
+    void rememberPath(int serverId, const QString &path);
+    void forgetPath(int serverId);
 
     // Авто-failover (ТЗ §12.6): в режиме «Авто» перебираем рабочие ноды молча.
     QList<int> m_failoverQueue;
