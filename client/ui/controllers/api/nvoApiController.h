@@ -9,6 +9,9 @@
 #include <QVector>
 #include <QVariantMap>
 #include <QNetworkRequest>
+#include <QElapsedTimer>
+#include <QJsonObject>
+#include <QPair>
 
 class QNetworkAccessManager;
 class QNetworkReply;
@@ -102,6 +105,15 @@ public slots:
     void connectViaStealthFallback();           // повторить последний сервер по VLESS (вызывает оркестратор при таймауте AWG)
     void connectAfterDeadTunnel();              // «Авто»: туннель встал, но данные не идут — следующая нода из очереди
     void probeTunnel(int attemptsLeft = 2);     // проба живости туннеля: GET /ping сквозь VPN → сигнал tunnelProbeFinished
+    // 11.12.2026: события подключения с Windows, macOS, iOS и Linux → POST /connection/event, в том же виде, что шлёт
+    // служба Android (§5.7). До этого сервер видел исход подключения только у Android. На Android вызовы ничего не
+    // делают: там события шлёт служба, она жива и в фоне.
+    void noteTunnelStarting();                  // конфиг импортирован, туннель поднимается — точка отсчёта времени подъёма
+    void reportTunnelUp();                      // «Подключено»: запоминаем время подъёма; само событие tunnel_up уйдёт после пробы
+    void reportTunnelDead(const QString &reason); // туннель поднят, но данные не идут, или оборвался сам: tunnel_dead
+    void reportConnectFail(const QString &reason); // попытка закончилась без рабочего туннеля: connect_fail
+    void reportTunnelError(int errorCode);      // движок подключения вернул ошибку: connect_fail, если за ней не последует запасной путь
+    void flushConnectionEvents();               // проба прошла, данные идут: tunnel_up (или switch ok) и отправка очереди
     bool handleDeepLink(const QString &url);    // nvovpn://login?code=XXXX → loginByCode
     QString token() const;
     void loginWithGoogle();                      // Google-вход через polling: открыть браузер + опрашивать /auth/poll
@@ -245,6 +257,23 @@ private:
     QString m_iapPricePerMonth1y;
     bool m_iapLoading = false;
     QString m_iapError;
+
+    // События подключения (11.12.2026, не Android). Очередь в памяти: до kEventQueueMax событий, отправка по одному;
+    // событие старше kEventMaxAgeMs не отправляем — время ему ставит сервер, запоздавшее событие вводило бы в заблуждение.
+    void queueConnectionEvent(const QString &event, QJsonObject fields);
+    void postNextConnectionEvent();
+    bool finishSwitch(bool ok);                  // закрыть начатый переход на запасной путь событием switch; false — перехода не было
+    QList<QPair<qint64, QJsonObject>> m_eventQueue; // (момент события по m_eventClock, тело запроса)
+    bool m_eventInFlight = false;
+    QElapsedTimer m_eventClock;                  // монотонные часы: перевод системного времени не портит длительности
+    qint64 m_tunnelStartMs = -1;                 // когда начали поднимать туннель (-1 — попытки нет)
+    qint64 m_tunnelUpMs = -1;                    // когда туннель встал (-1 — не поднят)
+    qint64 m_pendingUpMs = -1;                   // время подъёма, ждущее пробы: tunnel_up шлём, только когда данные пошли
+    QString m_lastDeadReason;                    // причина последнего tunnel_dead — уйдёт в reason перехода на запасной путь
+    QString m_switchReason;                      // почему начат текущий переход: no_handshake | tunnel_lost | probe_fail
+    QString m_currentPath = QStringLiteral("awg"); // путь текущей попытки: awg | vless | vless-direct | vless-cdn | подсказка сервера
+    QString m_switchFromPath;                    // идёт переход с этого пути на запасной (пусто — перехода нет)
+    qint64 m_switchStartMs = -1;
 
     // Авто-failover (ТЗ §12.6): в режиме «Авто» перебираем рабочие ноды молча.
     QList<int> m_failoverQueue;

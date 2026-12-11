@@ -295,6 +295,7 @@ void CoreController::initControllers()
             m_stealthWatchdog->stop();
             m_nvoApiController->clearAutoConnectFlag();   // успешно подключились — «авто-старт» больше не в силе
             m_nvoApiController->notifyConnected();        // awg встал → снять «память» провала (снова awg-first)
+            m_nvoApiController->reportTunnelUp();         // 11.12.2026: время подъёма для события tunnel_up (уйдёт после пробы)
             // Запоминаем, что живой awg-туннель БЫЛ: если он оборвётся сам, это повод уйти на VLESS.
             m_awgTunnelWasUp = (m_nvoApiController->lastProtocol() == QStringLiteral("amneziawg"));
             // Android: живость посреди сессии и перерейс awg→VLESS(direct)→VLESS(CDN) целиком в СЛУЖБЕ
@@ -318,6 +319,7 @@ void CoreController::initControllers()
             // Осознанное «Отключить» сюда не приводит — его помечает closeConnectionByUser().
             m_awgTunnelWasUp = false;
             if (!m_connectionUiController->takeUserInitiatedClose()) {
+                m_nvoApiController->reportTunnelDead(QStringLiteral("tunnel_lost"));   // рабочий awg оборвался сам
                 m_nvoApiController->connectViaStealthFallback();
             }
         }
@@ -330,11 +332,16 @@ void CoreController::initControllers()
 #ifdef Q_OS_IOS
             IosController::Instance()->confirmTunnelAlive();   // 01.10.2026: подозрение сторожа живости не подтвердилось
 #endif
+            // 11.12.2026: туннель заведомо несёт данные — событие tunnel_up (или итог перехода) и отправка очереди.
+            if (m_connectionUiController->isConnected() && !m_nvoApiController->serviceSwitching()) {
+                m_nvoApiController->flushConnectionEvents();
+            }
         }
         if (alive || m_stealthFallbackPending || m_nvoApiController->serviceSwitching()
                 || !m_connectionUiController->isConnected()) {
             return;
         }
+        m_nvoApiController->reportTunnelDead(QStringLiteral("probe_fail"));   // «Подключено», но проба сквозь туннель не прошла
         if (m_awgTunnelWasUp && m_nvoApiController->stealthMode() == 1) {
             // awg «подключён», но трафик не идёт → рвём awg и уходим на VLESS (teardown-first, как обычный фолбек).
             startStealthFallback();
@@ -358,6 +365,7 @@ void CoreController::initControllers()
         } else {
             // Явно выбранная страна либо ноды кончились — честный статус вместо ложного «Подключено».
             m_connectionUiController->closeConnection();
+            m_nvoApiController->reportConnectFail(QStringLiteral("dead_tunnel"));
             emit m_pageController->showErrorMessage(
                 tr("Соединение установлено, но данные не проходят — вероятно, ваша сеть блокирует VPN. "
                    "Попробуйте другой сервер или другую сеть."));
@@ -380,6 +388,7 @@ void CoreController::initControllers()
                 if (m_importController->extractConfigFromData(config)) {
                     m_importController->importConfig();
                     m_connectionUiController->openConnection();
+                    m_nvoApiController->noteTunnelStarting();   // 11.12.2026: точка отсчёта времени подъёма туннеля
                     // Только для AWG в режиме «авто» сторожим handshake — иначе (VLESS/always/выкл) watchdog не нужен.
                     if (m_nvoApiController->lastProtocol() == QStringLiteral("amneziawg")
                             && m_nvoApiController->stealthMode() == 1) {

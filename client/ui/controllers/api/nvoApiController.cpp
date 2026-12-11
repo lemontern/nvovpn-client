@@ -141,6 +141,14 @@ namespace
     QString awgFailKey(int serverId) { return QStringLiteral("Conf/nvoAwgFail/%1").arg(serverId); }
     // §5.7: липкая память «на этом сервере работает только CDN» (сеть режет прямые IP). 14 дней — сети меняются.
     constexpr qint64 kPreferCdnTtlSec = 14 * 24 * 3600;
+    // 11.12.2026: события подключения с платформ без службы Android. Пределы длительностей — как у службы и у сервера
+    // (ms ≤ 3 600 000, alive_s ≤ 604 800): за ними сервер отвечает 422 и событие пропадает.
+    constexpr int kEventQueueMax = 50;
+    constexpr qint64 kEventMaxAgeMs = 10 * 60 * 1000;
+    constexpr int kEventPostTimeoutMs = 6000;
+    constexpr int kEventAfterTeardownMs = 2000;   // после снятия туннеля маршрут возвращается за ~1 с — запрос раньше ушёл бы в никуда
+    constexpr qint64 kEventMaxMs = 3600000;
+    constexpr qint64 kEventMaxAliveSec = 604800;
     QString preferCdnKey(int serverId) { return QStringLiteral("Conf/nvoPreferCdn/%1").arg(serverId); }
 
     int httpStatus(QNetworkReply *reply)
@@ -242,6 +250,7 @@ NvoApiController::NvoApiController(SecureQSettings *settings, NvoServersModel *s
     // ручной коннект секундой позже уже работает. Не пугаем пользователя этим диалогом на старте —
     // гасим ошибки коннекта в этом окне. Дальше ошибки показываются как обычно.
     QTimer::singleShot(8000, this, [this]() { m_startupGrace = false; });
+    m_eventClock.start();
 
     // Любой ответ сервера (даже 4xx) = база жива → счётчик переключений обнуляем, иначе после круга
     // по мёртвым базам перебор остался бы заблокированным до перезапуска.
@@ -371,11 +380,11 @@ void NvoApiController::connectViaStealthFallback()
 {
     // Вызывается оркестратором, когда AWG не поднялся за таймаут. Перезапрашиваем тот же
     // сервер по VLESS. Тот же путь configReady → import → openConnection поднимет xray-туннель.
-    if (m_lastConnectServerId < 0 || m_stealthMode == 0) {
+    if (m_lastConnectServerId < 0 || m_stealthMode == 0 || m_lastProtocol == QStringLiteral("vless")) {
+        // Маскировка выключена либо мы уже на VLESS — второго фолбека нет. Запасного пути не будет, поэтому
+        // накопленные события (обрыв туннеля) отправляем обычной сетью, когда вернётся маршрут.
+        QTimer::singleShot(kEventAfterTeardownMs, this, &NvoApiController::postNextConnectionEvent);
         return;
-    }
-    if (m_lastProtocol == QStringLiteral("vless")) {
-        return; // уже на VLESS — второго фолбека нет
     }
     // awg на этом сервере не встал — помечаем провал: следующий коннект на него пойдёт сразу VLESS
     // (адаптивно, без потери таймаута). Метка живёт kAwgFailTtlSec и снимается при удачном awg-коннекте.
@@ -384,6 +393,12 @@ void NvoApiController::connectViaStealthFallback()
     // в мёртвый туннель и остались без ACK. Переиспользование такого соединения = запрос в никуда,
     // поэтому пул соединений сбрасываем и открываем новое (авторизация/куки не трогаются).
     m_nam->clearConnectionCache();
+    // Переход на запасной путь: его итог (switch, ok) уйдёт, когда запасной туннель поднимется и пройдёт пробу — или не пройдёт.
+    m_switchFromPath = m_currentPath.isEmpty() ? QStringLiteral("awg") : m_currentPath;
+    m_switchStartMs = m_eventClock.elapsed();
+    // Почему уходим с awg: он был поднят и умер (причина из tunnel_dead) либо не поднялся вовсе.
+    m_switchReason = m_lastDeadReason.isEmpty() ? QStringLiteral("no_handshake") : m_lastDeadReason;
+    m_lastDeadReason.clear();
     requestConfig(m_lastConnectServerId, QStringLiteral("vless"));
 }
 
@@ -399,6 +414,7 @@ void NvoApiController::connectAfterDeadTunnel()
     }
     m_failoverQueue.removeAll(dead);
     if (m_failoverQueue.isEmpty()) {
+        reportConnectFail(QStringLiteral("all_servers_dead"));
         emit errorOccurred(tr("Соединение установлено, но данные не проходят — вероятно, ваша сеть блокирует VPN. "
                               "Попробуйте другой сервер или другую сеть."));
         return;
@@ -540,6 +556,7 @@ void NvoApiController::publishServiceExtras(const QJsonObject &root, int serverI
     const QString currentPath = (actualProto == QStringLiteral("vless"))
             ? (pathHint.isEmpty() ? QStringLiteral("vless-direct") : pathHint)
             : QStringLiteral("awg");
+    m_currentPath = currentPath;   // для событий подключения на платформах без службы Android
 
     QList<QPair<QString, QString>> raw;   // (path, vless://)
     for (const QJsonValue &v : root.value(QStringLiteral("candidates")).toArray()) {
@@ -618,8 +635,210 @@ void NvoApiController::probeTunnel(int attemptsLeft)
     });
 }
 
+// ---- События подключения (11.12.2026): Windows, macOS, iOS, Linux. Имена событий и полей — как у службы Android. ----
+//
+// Смысл событий на сервере (их читают детектор зависаний, сторож и отчёт активаций):
+//   tunnel_up    — подключение состоялось И данные идут. Отправляем только после успешной пробы сквозь туннель:
+//                  движок VLESS сообщает «Подключено» сразу после запуска, ещё не зная, отвечает ли сервер, а
+//                  детектор зависаний считает tunnel_up доказательством рабочей связи.
+//   tunnel_dead  — туннель был поднят, но данные не идут (probe_fail) или он оборвался сам (tunnel_lost).
+//   switch       — переход awg → запасной путь; ok = запасной путь прошёл пробу; reason — почему ушли с awg.
+//   connect_fail — попытка закончилась без рабочего туннеля.
+
+void NvoApiController::noteTunnelStarting()
+{
+    m_tunnelStartMs = m_eventClock.elapsed();
+    m_tunnelUpMs = -1;
+    m_pendingUpMs = -1;
+}
+
+void NvoApiController::reportTunnelUp()
+{
+    if (m_tunnelStartMs < 0) {
+        return;   // «Подключено» без новой попытки (смена сети, повторный сигнал состояния) — уже учтено
+    }
+    const qint64 now = m_eventClock.elapsed();
+    m_pendingUpMs = qBound<qint64>(0, now - m_tunnelStartMs, kEventMaxMs);
+    m_tunnelStartMs = -1;
+    m_tunnelUpMs = now;
+}
+
+bool NvoApiController::finishSwitch(bool ok)
+{
+    if (m_switchFromPath.isEmpty()) {
+        return false;
+    }
+    const int ms = int(qBound<qint64>(0, m_eventClock.elapsed() - m_switchStartMs, kEventMaxMs));
+    // Сервер не ответил на запрос запасного пути — фактического пути нет, остаётся запрошенный («vless»).
+    QJsonObject fields { { QStringLiteral("proto"), m_switchFromPath },
+                         { QStringLiteral("to"), m_currentPath },
+                         { QStringLiteral("ms"), ms },
+                         { QStringLiteral("ok"), ok },
+                         { QStringLiteral("reason"), m_switchReason } };
+    if (m_lastConnectServerId >= 0) {
+        fields.insert(QStringLiteral("server_id"), m_lastConnectServerId);
+    }
+    queueConnectionEvent(QStringLiteral("switch"), fields);
+    m_switchFromPath.clear();
+    m_switchReason.clear();
+    m_switchStartMs = -1;
+    m_pendingUpMs = -1;   // подъём запасного пути учтён событием switch, отдельного tunnel_up у него нет
+    return true;
+}
+
+void NvoApiController::reportTunnelDead(const QString &reason)
+{
+    m_pendingUpMs = -1;   // данные так и не пошли — tunnel_up этому подъёму не положен
+    if (finishSwitch(false)) {
+        m_tunnelUpMs = -1;
+        return;   // не заработал запасной путь: это неудачный переход, а не обрыв рабочего туннеля
+    }
+    if (m_tunnelUpMs < 0) {
+        return;   // туннель не поднимался — объявлять мёртвым нечего
+    }
+    const int aliveS = int(qBound<qint64>(0, (m_eventClock.elapsed() - m_tunnelUpMs) / 1000, kEventMaxAliveSec));
+    m_tunnelUpMs = -1;
+    m_lastDeadReason = reason;
+    QJsonObject fields { { QStringLiteral("proto"), m_currentPath },
+                         { QStringLiteral("alive_s"), aliveS },
+                         { QStringLiteral("reason"), reason } };
+    if (m_lastConnectServerId >= 0) {
+        fields.insert(QStringLiteral("server_id"), m_lastConnectServerId);
+    }
+    queueConnectionEvent(QStringLiteral("tunnel_dead"), fields);
+}
+
+void NvoApiController::reportConnectFail(const QString &reason)
+{
+    finishSwitch(false);   // начатый переход на запасной путь закончился ничем
+    m_tunnelStartMs = -1;
+    m_tunnelUpMs = -1;
+    m_pendingUpMs = -1;
+    m_lastDeadReason.clear();
+    QJsonObject fields { { QStringLiteral("reason"), reason } };
+    // «Сервер подобрать не удалось» — ни сервера, ни пути у такой попытки нет; значения прошлой попытки не подставляем.
+    if (reason != QStringLiteral("no_server")) {
+        fields.insert(QStringLiteral("proto"), m_currentPath);
+        if (m_lastConnectServerId >= 0) {
+            fields.insert(QStringLiteral("server_id"), m_lastConnectServerId);
+        }
+    }
+    queueConnectionEvent(QStringLiteral("connect_fail"), fields);
+    // Туннеля нет или его сейчас снимают: запрос пойдёт обычной сетью, когда вернётся маршрут.
+    QTimer::singleShot(kEventAfterTeardownMs, this, &NvoApiController::postNextConnectionEvent);
+}
+
+void NvoApiController::reportTunnelError(int errorCode)
+{
+    // Ошибка AmneziaWG при включённой маскировке — не итог попытки: оркестратор уходит на VLESS, и итог сообщит
+    // переход (switch). Итог — ошибка VLESS (запасного пути больше нет) или AmneziaWG при выключенной маскировке.
+    if (m_lastProtocol != QStringLiteral("vless") && m_stealthMode != 0) {
+        return;
+    }
+    reportConnectFail(QStringLiteral("tunnel_error_%1").arg(errorCode));
+}
+
+void NvoApiController::flushConnectionEvents()
+{
+    // Сюда приходим после успешной пробы сквозь туннель: данные идут.
+    m_lastDeadReason.clear();
+    if (!finishSwitch(true) && m_pendingUpMs >= 0) {
+        QJsonObject fields { { QStringLiteral("proto"), m_currentPath },
+                             { QStringLiteral("ms"), int(m_pendingUpMs) } };
+        if (m_lastConnectServerId >= 0) {
+            fields.insert(QStringLiteral("server_id"), m_lastConnectServerId);
+        }
+        queueConnectionEvent(QStringLiteral("tunnel_up"), fields);
+    }
+    m_pendingUpMs = -1;
+    postNextConnectionEvent();
+}
+
+void NvoApiController::queueConnectionEvent(const QString &event, QJsonObject fields)
+{
+#if defined(Q_OS_ANDROID)
+    Q_UNUSED(event)
+    Q_UNUSED(fields)
+#else
+    if (m_token.isEmpty()) {
+        return;
+    }
+    // Пределы длины — те же, что проверяет сервер (proto и to ≤ 20, reason ≤ 80, app ≤ 40): за ними он ответит 422.
+    const auto clip = [&fields](const QString &key, int limit) {
+        if (!fields.contains(key)) {
+            return;
+        }
+        const QString v = fields.value(key).toString();
+        if (v.isEmpty()) {
+            fields.remove(key);
+        } else if (v.size() > limit) {
+            fields.insert(key, v.left(limit));
+        }
+    };
+    clip(QStringLiteral("proto"), 20);
+    clip(QStringLiteral("to"), 20);
+    clip(QStringLiteral("reason"), 80);
+    fields.insert(QStringLiteral("event"), event);
+#if defined(APP_VERSION)
+    fields.insert(QStringLiteral("app"), QStringLiteral(APP_VERSION).left(40));
+#else
+    fields.insert(QStringLiteral("app"), QCoreApplication::applicationVersion().left(40));
+#endif
+    while (m_eventQueue.size() >= kEventQueueMax) {
+        m_eventQueue.removeFirst();
+    }
+    m_eventQueue.append({ m_eventClock.elapsed(), fields });
+#endif
+}
+
+void NvoApiController::postNextConnectionEvent()
+{
+    if (m_eventInFlight || m_token.isEmpty()) {
+        return;
+    }
+    const qint64 now = m_eventClock.elapsed();
+    while (!m_eventQueue.isEmpty() && now - m_eventQueue.first().first > kEventMaxAgeMs) {
+        m_eventQueue.removeFirst();
+    }
+    if (m_eventQueue.isEmpty()) {
+        return;
+    }
+    const qint64 stamp = m_eventQueue.first().first;
+    QNetworkRequest req = makeRequest(QStringLiteral("/connection/event"), true);
+    req.setTransferTimeout(std::chrono::milliseconds(kEventPostTimeoutMs));
+    m_eventInFlight = true;
+    QNetworkReply *reply = m_nam->post(req, QJsonDocument(m_eventQueue.first().second).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, stamp]() {
+        reply->deleteLater();
+        m_eventInFlight = false;
+        const int status = httpStatus(reply);
+        if (status == 0 || status >= 500 || status == 429) {
+            // Сети нет, запрос ушёл в мёртвый туннель, сервер сбоит или просит не частить — событие ждёт следующей отправки.
+            return;
+        }
+        if (status == 401) {
+            m_eventQueue.clear();   // вход недействителен — эти события уже никому не приписать
+            return;
+        }
+        // 2xx — принято. Прочие 4xx (422 — значение вне пределов сервера): повтор того же события ничего не изменит,
+        // убираем его и идём к следующему.
+        if (!m_eventQueue.isEmpty() && m_eventQueue.first().first == stamp) {
+            m_eventQueue.removeFirst();
+        }
+        postNextConnectionEvent();
+    });
+}
+
 void NvoApiController::connectToSelected()
 {
+    // Новая попытка по нажатию или автозапуску: переход на запасной путь, не доведённый прошлой попыткой
+    // (человек отключился раньше), к ней не относится — иначе её успех ушёл бы на сервер событием switch.
+    m_switchFromPath.clear();
+    m_switchReason.clear();
+    m_lastDeadReason.clear();
+    m_switchStartMs = -1;
+    m_tunnelStartMs = -1;
+    m_pendingUpMs = -1;
     // Протокол выбирает protoForServer(): «Всегда Stealth» — VLESS; «Авто» — VLESS, если awg на
     // сервере недавно провалился, иначе awg (фолбек по таймауту); «Выкл» — только awg.
     if (m_selectedServerId >= 0) {
@@ -660,6 +879,7 @@ void NvoApiController::tryNextFailover()
 {
     if (m_failoverQueue.isEmpty()) {
         m_inFailover = false;
+        reportConnectFail(QStringLiteral("no_server"));
         emit errorOccurred(tr("Не удалось подобрать сервер, попробуйте позже"));
         return;
     }
@@ -858,6 +1078,9 @@ void NvoApiController::setBusy(bool busy)
 void NvoApiController::setToken(const QString &token)
 {
     const bool wasAuth = !m_token.isEmpty();
+    if (m_token != token) {
+        m_eventQueue.clear();   // события подключения прежнего входа под другим аккаунтом не отправляем
+    }
     m_token = token;
     m_tokenSaveTimer->stop();
     m_tokenNoticeTimer->stop();
@@ -1289,6 +1512,8 @@ void NvoApiController::requestConfig(int serverId, const QString &protocol)
         m_lastConnectViaStealth = viaStealth;
         emit lastConnectViaStealthChanged();
     }
+    // Путь для событий подключения: пока сервер не ответил — запрошенный протокол, после ответа его уточнит publishServiceExtras.
+    m_currentPath = viaStealth ? QStringLiteral("vless") : QStringLiteral("awg");
     setBusy(true);
     const int startBase = m_apiBaseIdx;
     const QJsonObject body { { "server_id", serverId }, { "protocol", protocol },
@@ -1341,6 +1566,9 @@ void NvoApiController::requestConfig(int serverId, const QString &protocol)
             m_inFailover = false;
             m_failoverQueue.clear();
             setBusy(false);
+            // Сервер ответил ошибкой или без конфигурации — «no_config»; ответа нет вовсе — «api_unreachable»
+            // (такое событие уйдёт, только если связь с сервером вернётся за kEventMaxAgeMs).
+            reportConnectFail(status > 0 ? QStringLiteral("no_config") : QStringLiteral("api_unreachable"));
             emit errorOccurred(wasExplicit ? tr("Этот сервер сейчас недоступен, выберите другой")
                                            : tr("Не удалось подключиться, попробуйте позже"));
             return;

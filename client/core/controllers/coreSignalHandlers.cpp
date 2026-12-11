@@ -97,6 +97,8 @@ void CoreSignalHandlers::initErrorMessagesHandler()
         // тихо остаёмся отключёнными (юзер/фолбек подключат). Ошибки РУЧНЫХ попыток показываем как прежде.
         const bool wasAuto = m_coreController->m_nvoApiController->takeAutoConnectFlag();
         const bool inGrace = m_coreController->m_nvoApiController->inStartupGrace();
+        // 11.12.2026: событие connect_fail на сервер (не Android — там шлёт служба); показ ошибки человеку не меняется.
+        m_coreController->m_nvoApiController->reportTunnelError(static_cast<int>(errorCode));
         if (!wasAuto && !inGrace) {
             emit m_coreController->m_pageController->showErrorMessage(errorCode);
         }
