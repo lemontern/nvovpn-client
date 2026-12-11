@@ -398,6 +398,7 @@ void NvoApiController::connectViaStealthFallback()
     m_switchStartMs = m_eventClock.elapsed();
     // Почему уходим с awg: он был поднят и умер (причина из tunnel_dead) либо не поднялся вовсе.
     m_switchReason = m_lastDeadReason.isEmpty() ? QStringLiteral("no_handshake") : m_lastDeadReason;
+    m_switchPhase = eventPhase();
     m_lastDeadReason.clear();
     requestConfig(m_lastConnectServerId, QStringLiteral("vless"));
 }
@@ -644,6 +645,14 @@ void NvoApiController::probeTunnel(int attemptsLeft)
 //   tunnel_dead  — туннель был поднят, но данные не идут (probe_fail) или он оборвался сам (tunnel_lost).
 //   switch       — переход awg → запасной путь; ok = запасной путь прошёл пробу; reason — почему ушли с awg.
 //   connect_fail — попытка закончилась без рабочего туннеля.
+// У tunnel_dead, switch и connect_fail есть поле phase: connect — первичное подключение (с нажатия «Подключить»
+// туннель ещё не проходил пробу), session — данные уже шли. По нему сервер отделяет первичный уход awg → VLESS
+// (обычное дело в сетях, где AmneziaWG режут) от обрыва посреди сессии.
+
+QString NvoApiController::eventPhase() const
+{
+    return m_sessionProven ? QStringLiteral("session") : QStringLiteral("connect");
+}
 
 void NvoApiController::noteTunnelStarting()
 {
@@ -674,13 +683,15 @@ bool NvoApiController::finishSwitch(bool ok)
                          { QStringLiteral("to"), m_currentPath },
                          { QStringLiteral("ms"), ms },
                          { QStringLiteral("ok"), ok },
-                         { QStringLiteral("reason"), m_switchReason } };
+                         { QStringLiteral("reason"), m_switchReason },
+                         { QStringLiteral("phase"), m_switchPhase } };
     if (m_lastConnectServerId >= 0) {
         fields.insert(QStringLiteral("server_id"), m_lastConnectServerId);
     }
     queueConnectionEvent(QStringLiteral("switch"), fields);
     m_switchFromPath.clear();
     m_switchReason.clear();
+    m_switchPhase.clear();
     m_switchStartMs = -1;
     m_pendingUpMs = -1;   // подъём запасного пути учтён событием switch, отдельного tunnel_up у него нет
     return true;
@@ -701,7 +712,8 @@ void NvoApiController::reportTunnelDead(const QString &reason)
     m_lastDeadReason = reason;
     QJsonObject fields { { QStringLiteral("proto"), m_currentPath },
                          { QStringLiteral("alive_s"), aliveS },
-                         { QStringLiteral("reason"), reason } };
+                         { QStringLiteral("reason"), reason },
+                         { QStringLiteral("phase"), eventPhase() } };
     if (m_lastConnectServerId >= 0) {
         fields.insert(QStringLiteral("server_id"), m_lastConnectServerId);
     }
@@ -715,7 +727,7 @@ void NvoApiController::reportConnectFail(const QString &reason)
     m_tunnelUpMs = -1;
     m_pendingUpMs = -1;
     m_lastDeadReason.clear();
-    QJsonObject fields { { QStringLiteral("reason"), reason } };
+    QJsonObject fields { { QStringLiteral("reason"), reason }, { QStringLiteral("phase"), eventPhase() } };
     // «Сервер подобрать не удалось» — ни сервера, ни пути у такой попытки нет; значения прошлой попытки не подставляем.
     if (reason != QStringLiteral("no_server")) {
         fields.insert(QStringLiteral("proto"), m_currentPath);
@@ -751,6 +763,7 @@ void NvoApiController::flushConnectionEvents()
         queueConnectionEvent(QStringLiteral("tunnel_up"), fields);
     }
     m_pendingUpMs = -1;
+    m_sessionProven = true;   // дальше всё, что случится с этим подключением, — фаза «session»
     postNextConnectionEvent();
 }
 
@@ -835,10 +848,12 @@ void NvoApiController::connectToSelected()
     // (человек отключился раньше), к ней не относится — иначе её успех ушёл бы на сервер событием switch.
     m_switchFromPath.clear();
     m_switchReason.clear();
+    m_switchPhase.clear();
     m_lastDeadReason.clear();
     m_switchStartMs = -1;
     m_tunnelStartMs = -1;
     m_pendingUpMs = -1;
+    m_sessionProven = false;   // с этого нажатия туннель ещё не доказал, что несёт данные: фаза «connect»
     // Протокол выбирает protoForServer(): «Всегда Stealth» — VLESS; «Авто» — VLESS, если awg на
     // сервере недавно провалился, иначе awg (фолбек по таймауту); «Выкл» — только awg.
     if (m_selectedServerId >= 0) {
