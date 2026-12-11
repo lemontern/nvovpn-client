@@ -14,6 +14,7 @@
 #include <QTimer>
 #include <QRandomGenerator>
 #include <chrono>
+#include <memory>
 #include <algorithm>
 #include <QDebug>
 
@@ -149,6 +150,11 @@ namespace
     constexpr int kEventAfterTeardownMs = 2000;   // после снятия туннеля маршрут возвращается за ~1 с — запрос раньше ушёл бы в никуда
     constexpr qint64 kEventMaxMs = 3600000;
     constexpr qint64 kEventMaxAliveSec = 604800;
+    constexpr int kEventRetryMs = 60 * 1000;      // повтор отправки очереди после временного отказа (сеть, 5xx, 429)
+    // 11.12.2026: вторая, нейтральная цель пробы туннеля. Проба только к нашему API делала его единой точкой отказа:
+    // API недоступен с выхода (так было 06.12) — и рабочий туннель признавался мёртвым. Запрос без токена и без
+    // подписи приложения, ответ — пустой 204. Адрес уходит и службе Android (ping_urls), у неё проба без заголовков.
+    constexpr char kNeutralProbeUrl[] = "https://www.gstatic.com/generate_204";
     QString preferCdnKey(int serverId) { return QStringLiteral("Conf/nvoPreferCdn/%1").arg(serverId); }
 
     int httpStatus(QNetworkReply *reply)
@@ -251,6 +257,10 @@ NvoApiController::NvoApiController(SecureQSettings *settings, NvoServersModel *s
     // гасим ошибки коннекта в этом окне. Дальше ошибки показываются как обычно.
     QTimer::singleShot(8000, this, [this]() { m_startupGrace = false; });
     m_eventClock.start();
+    m_eventRetryTimer = new QTimer(this);
+    m_eventRetryTimer->setSingleShot(true);
+    m_eventRetryTimer->setInterval(kEventRetryMs);
+    connect(m_eventRetryTimer, &QTimer::timeout, this, &NvoApiController::postNextConnectionEvent);
 
     // Любой ответ сервера (даже 4xx) = база жива → счётчик переключений обнуляем, иначе после круга
     // по мёртвым базам перебор остался бы заблокированным до перезапуска.
@@ -589,12 +599,13 @@ void NvoApiController::publishServiceExtras(const QJsonObject &root, int serverI
         }
     }
 
-    // Службе Android — три адреса, как раньше (текущая база и две следующие): она опрашивает их по очереди
-    // с пределом 5 с на каждый, и с пятью мёртвый туннель определялся бы за 25 с вместо 15.
+    // Служба Android проверяет адреса по порядку и считает туннель живым, если ответил любой. Адресов по-прежнему
+    // три (время признания туннеля мёртвым не растёт), но второй теперь нейтральный: недоступность нашего API
+    // с выхода больше не выглядит как обрыв туннеля.
     QJsonArray pingUrls;
-    for (int i = 0; i < qMin(API_BASE_COUNT, 3); ++i) {
-        pingUrls.append(QString::fromLatin1(API_BASES[(m_apiBaseIdx + i) % API_BASE_COUNT]) + QStringLiteral("/ping"));
-    }
+    pingUrls.append(QString::fromLatin1(API_BASES[m_apiBaseIdx]) + QStringLiteral("/ping"));
+    pingUrls.append(QString::fromLatin1(kNeutralProbeUrl));
+    pingUrls.append(QString::fromLatin1(API_BASES[(m_apiBaseIdx + 1) % API_BASE_COUNT]) + QStringLiteral("/ping"));
     const QJsonObject liveness {
         { QStringLiteral("ping_urls"), pingUrls },
         { QStringLiteral("api_base"), apiBase() },
@@ -611,6 +622,11 @@ void NvoApiController::publishServiceExtras(const QJsonObject &root, int serverI
 // Ответ есть → туннель реально несёт трафик. У «чёрной дыры» DPI запрос НЕ ошибётся быстро, а
 // зависнет — поэтому жёсткий таймаут (TransferTimeoutAttribute). Таймаут/ошибка после ретраев =
 // мёртвый туннель (см. CoreController: awg→фолбек на VLESS, VLESS→честный статус вместо «Подключено»).
+//
+// 11.12.2026: мёртвым туннель признаём, только если не ответили ОБЕ цели — наш API и нейтральный адрес.
+// Первая попытка — только API (в обычном случае к постороннему адресу не ходим вовсе). Если она не удалась,
+// вторая попытка спрашивает API и нейтральный адрес одновременно: время до вердикта не растёт. Ответил только
+// нейтральный адрес — туннель жив, а недоступность API сквозь него уйдёт на сервер пометкой в tunnel_up.
 void NvoApiController::probeTunnel(int attemptsLeft)
 {
     // 17.09.2026: на iOS проба уходила МИМО туннеля — по keep-alive соединению, открытому запросом /connect
@@ -618,22 +634,63 @@ void NvoApiController::probeTunnel(int attemptsLeft)
     // а не с выхода ноды (у Android — с выхода). Такая проба «жива» и при мёртвом туннеле.
     // Пул сбрасываем — новое соединение идёт уже через VPN.
     m_nam->clearConnectionCache();
-    QNetworkRequest req = makeRequest(QStringLiteral("/ping?probe=1"), false);
-    req.setTransferTimeout(std::chrono::milliseconds(6000));
-    QNetworkReply *reply = m_nam->get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, attemptsLeft]() {
-        reply->deleteLater();
-        if (reply->error() == QNetworkReply::NoError) {
+    const bool lastAttempt = (attemptsLeft <= 1);
+    if (!lastAttempt) {
+        m_probeApiFailed = false;   // начался новый круг проб
+    }
+
+    struct Round {
+        int pending = 0;
+        bool settled = false;
+    };
+    const auto round = std::make_shared<Round>();
+    round->pending = lastAttempt ? 2 : 1;
+    const auto answer = [this, round, attemptsLeft, lastAttempt](bool ok, bool fromApi) {
+        --round->pending;
+        if (round->settled) {
+            return;   // вердикт уже вынесен по ответу другой цели
+        }
+        if (ok) {
+            round->settled = true;
+            // Сюда с нейтральной целью попадаем только на второй попытке, то есть первая проба API уже не удалась.
+            m_probeApiFailed = !fromApi;
             emit tunnelProbeFinished(true);
             return;
         }
-        if (attemptsLeft > 1) {
+        if (round->pending > 0) {
+            return;   // вторая цель ещё не ответила
+        }
+        round->settled = true;
+        if (!lastAttempt) {
             // Один ретрай — чтобы кратковременный сетевой блип не сорвал рабочий туннель.
             QTimer::singleShot(1500, this, [this, attemptsLeft]() { probeTunnel(attemptsLeft - 1); });
             return;
         }
         emit tunnelProbeFinished(false);
+    };
+
+    // Подпись приложения в запросе к API — та же, что у остальных запросов (makeRequest): по ней сервер узнаёт
+    // пробу сквозь туннель среди запросов с адреса выхода.
+    QNetworkRequest req = makeRequest(QStringLiteral("/ping?probe=1"), false);
+    req.setTransferTimeout(std::chrono::milliseconds(6000));
+    QNetworkReply *reply = m_nam->get(req);
+    connect(reply, &QNetworkReply::finished, this, [reply, answer]() {
+        reply->deleteLater();
+        answer(reply->error() == QNetworkReply::NoError, true);
     });
+
+    if (lastAttempt) {
+        // Нейтральная цель: ни токена, ни подписи приложения, ни куки — обычный запрос пустой страницы.
+        QNetworkRequest neutral { QUrl(QString::fromLatin1(kNeutralProbeUrl)) };
+        neutral.setTransferTimeout(std::chrono::milliseconds(6000));
+        neutral.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+        neutral.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+        QNetworkReply *neutralReply = m_nam->get(neutral);
+        connect(neutralReply, &QNetworkReply::finished, this, [neutralReply, answer]() {
+            neutralReply->deleteLater();
+            answer(neutralReply->error() == QNetworkReply::NoError, false);
+        });
+    }
 }
 
 // ---- События подключения (11.12.2026): Windows, macOS, iOS, Linux. Имена событий и полей — как у службы Android. ----
@@ -760,6 +817,10 @@ void NvoApiController::flushConnectionEvents()
         if (m_lastConnectServerId >= 0) {
             fields.insert(QStringLiteral("server_id"), m_lastConnectServerId);
         }
+        if (m_probeApiFailed) {
+            // Туннель жив (ответила нейтральная цель), но наш API сквозь него не ответил — серверу стоит это знать.
+            fields.insert(QStringLiteral("reason"), QStringLiteral("api_probe_fail"));
+        }
         queueConnectionEvent(QStringLiteral("tunnel_up"), fields);
     }
     m_pendingUpMs = -1;
@@ -826,7 +887,11 @@ void NvoApiController::postNextConnectionEvent()
         m_eventInFlight = false;
         const int status = httpStatus(reply);
         if (status == 0 || status >= 500 || status == 429) {
-            // Сети нет, запрос ушёл в мёртвый туннель, сервер сбоит или просит не частить — событие ждёт следующей отправки.
+            // Сети нет, запрос ушёл в мёртвый туннель, сервер сбоит или просит не частить — событие ждёт следующей
+            // отправки: по ближайшему поводу либо по таймеру. Старше kEventMaxAgeMs оно всё равно не уйдёт.
+            if (!m_eventRetryTimer->isActive()) {
+                m_eventRetryTimer->start();
+            }
             return;
         }
         if (status == 401) {

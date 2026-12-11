@@ -265,6 +265,8 @@ private:
     bool finishSwitch(bool ok);                  // закрыть начатый переход на запасной путь событием switch; false — перехода не было
     QList<QPair<qint64, QJsonObject>> m_eventQueue; // (момент события по m_eventClock, тело запроса)
     bool m_eventInFlight = false;
+    QTimer *m_eventRetryTimer = nullptr;         // повтор отправки очереди после временного отказа
+    bool m_probeApiFailed = false;               // последняя проба: туннель подтвердила только нейтральная цель, наш API не ответил
     QElapsedTimer m_eventClock;                  // монотонные часы: перевод системного времени не портит длительности
     qint64 m_tunnelStartMs = -1;                 // когда начали поднимать туннель (-1 — попытки нет)
     qint64 m_tunnelUpMs = -1;                    // когда туннель встал (-1 — не поднят)
