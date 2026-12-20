@@ -223,6 +223,7 @@ namespace
 NvoApiController::NvoApiController(SecureQSettings *settings, NvoServersModel *serversModel, QObject *parent)
     : QObject(parent),
       m_nam(new QNetworkAccessManager(this)),
+      m_probeNam(new QNetworkAccessManager(this)),
       m_settings(settings),
       m_serversModel(serversModel)
 {
@@ -779,7 +780,16 @@ void NvoApiController::probeTunnel(int attemptsLeft, bool forSentinel)
     // ещё до подъёма VPN: все 8 проб пяти пользователей iOS 1.0.2 пришли на сервер с адреса самого клиента,
     // а не с выхода ноды (у Android — с выхода). Такая проба «жива» и при мёртвом туннеле.
     // Пул сбрасываем — новое соединение идёт уже через VPN.
-    m_nam->clearConnectionCache();
+    // 21.12.2026: пробы идут через свой менеджер (m_probeNam), и перед каждой пробой сбрасывается только его пул.
+    // Сброс пула общего менеджера обрывает его незавершённые запросы (/user, /servers, события): они заканчиваются по
+    // сроку ошибкой отмены и выглядят как недоступная база API. Сторож живости пробует каждые десятки секунд, поэтому
+    // общий пул пробы больше не трогают. Исключение одно, как и раньше — раз на подключение: первая попытка обычной
+    // пробы после «Подключено». Соединения общего менеджера, открытые до подъёма туннеля, после него либо мертвы,
+    // либо идут мимо него, и следующий запрос к API не должен попасть на такое.
+    m_probeNam->clearConnectionCache();
+    if (!forSentinel && attemptsLeft > 1) {
+        m_nam->clearConnectionCache();
+    }
     // 11.12.2026: у сервера есть ещё не испробованные пути (не Android) — круг один и таймаут короче. Только при
     // первичном подключении: сеть заведомо есть (мы только что получили конфигурацию), и путь, не давший данных
     // сразу после подъёма, скорее всего перекрыт. Посреди сессии молчание чаще значит пропавшую сеть устройства —
@@ -856,14 +866,14 @@ void NvoApiController::probeTunnel(int attemptsLeft, bool forSentinel)
         neutral.setTransferTimeout(std::chrono::milliseconds(neutralTimeoutMs));
         neutral.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
         neutral.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
-        QNetworkReply *neutralReply = m_nam->get(neutral);
+        QNetworkReply *neutralReply = m_probeNam->get(neutral);
         connect(neutralReply, &QNetworkReply::finished, this, [neutralReply, answer]() {
             neutralReply->deleteLater();
             answer(neutralReply->error() == QNetworkReply::NoError, false);
         });
     };
 
-    QNetworkReply *reply = m_nam->get(req);
+    QNetworkReply *reply = m_probeNam->get(req);
     connect(reply, &QNetworkReply::finished, this, [reply, answer, sendNeutral, lastAttempt]() {
         reply->deleteLater();
         const bool ok = (reply->error() == QNetworkReply::NoError);
@@ -893,7 +903,7 @@ bool NvoApiController::networkProvenRecently() const
 // и в журнале доступа его не спутать с пробой сквозь туннель (?probe=1, адрес выхода сервера).
 void NvoApiController::probeDirect()
 {
-    m_nam->clearConnectionCache();   // соединения, открытые сквозь снятый туннель, мертвы
+    m_probeNam->clearConnectionCache();   // соединения проб, открытые сквозь снятый туннель, мертвы; общий пул не трогаем
     struct Round {
         int pending = 0;
         bool settled = false;
@@ -927,7 +937,7 @@ void NvoApiController::probeDirect()
         req.setTransferTimeout(std::chrono::milliseconds(kDirectProbeTimeoutMs));
         req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
         req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
-        QNetworkReply *reply = m_nam->get(req);
+        QNetworkReply *reply = m_probeNam->get(req);
         connect(reply, &QNetworkReply::finished, this, [this, reply, answer]() {
             reply->deleteLater();
             answer(!isConnectivityError(reply));

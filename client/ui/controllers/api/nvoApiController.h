@@ -238,6 +238,9 @@ private:
     static QByteArray clientUserAgent();       // «NvoVPN/1.0.2.235 (iOS 18.6)» — сборка объявляет себя бэкенду в каждом запросе
 
     QNetworkAccessManager *m_nam;
+    // 21.12.2026: пробы (probeTunnel, probeDirect) идут через свой менеджер. Каждой пробе нужно новое соединение, а сброс
+    // кэша соединений обрывает незавершённые запросы менеджера; у общего это /user, /servers и события подключения.
+    QNetworkAccessManager *m_probeNam;
     SecureQSettings *m_settings;
     NvoServersModel *m_serversModel;
 
