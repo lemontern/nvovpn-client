@@ -92,6 +92,9 @@ class AmneziaActivity : QtActivity() {
     private var pfd: ParcelFileDescriptor? = null
 
     private val actionResultHandlers = mutableMapOf<Int, ActivityResultHandler>()
+    // Запрос разрешения VPN: показано ли уже окно и какой запуск выполнить после разрешения (см. checkVpnPermission).
+    private var vpnPermissionRequestActive = false
+    private var pendingAfterVpnPermission: (() -> Unit)? = null
     private val permissionRequestHandlers = mutableMapOf<Int, PermissionRequestHandler>()
 
     private var isActivityResumed = false
@@ -603,16 +606,35 @@ class AmneziaActivity : QtActivity() {
             return
         }
 
+        // Пока человек читает пояснение и системное окно, приложение успевает запросить запуск ещё раз
+        // (сторож рукопожатия AWG уводит на запасной путь). Раньше каждый запуск показывал своё окно:
+        // второе всплывало уже при поднятом VPN, а «Продолжить» в нём заставляло систему заново
+        // подтверждать VPN и поднимало устаревший конфиг первой попытки. Теперь окно одно, а после
+        // разрешения выполняется последний запрошенный запуск.
+        pendingAfterVpnPermission = onPermissionGranted
+        if (vpnPermissionRequestActive) {
+            Log.d(TAG, "VPN permission request is already shown, keeping the latest start request")
+            return
+        }
+        vpnPermissionRequestActive = true
+        val finishRequest = { granted: Boolean ->
+            vpnPermissionRequestActive = false
+            val latestStart = pendingAfterVpnPermission
+            pendingAfterVpnPermission = null
+            if (granted) latestStart?.invoke()
+        }
+
         // Запрос системного диалога Android (появляется только когда разрешение ещё не дано).
         val requestSystemPermission = {
             startActivityForResult(intent, CHECK_VPN_PERMISSION_ACTION_CODE, ActivityResultHandler(
                 onSuccess = {
                     Log.d(TAG, "Vpn permission granted")
                     Toast.makeText(this@AmneziaActivity, resources.getText(R.string.vpnGranted), Toast.LENGTH_LONG).show()
-                    onPermissionGranted()
+                    finishRequest(true)
                 },
                 onFail = {
                     Log.w(TAG, "Vpn permission denied")
+                    finishRequest(false)
                     showOnVpnPermissionRejectDialog()
                     mainScope.launch {
                         qtInitialized.await()
@@ -630,6 +652,7 @@ class AmneziaActivity : QtActivity() {
             .setCancelable(false)
             .setNegativeButton(R.string.cancel) { _, _ ->
                 Log.w(TAG, "VPN permission explanation cancelled")
+                finishRequest(false)
                 mainScope.launch {
                     qtInitialized.await()
                     QtAndroidController.onVpnPermissionRejected()
