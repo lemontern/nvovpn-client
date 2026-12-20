@@ -99,7 +99,9 @@ protected:
 
 private:
     QTimer* m_timeoutTimer;
-    ErrorCode m_lastError;
+    // 21.12.2026: начальное значение обязательно. Без него протокол, чей start() вернул ошибку, не записав её
+    // через setLastError(), отдавал в окно ошибки и в события случайное число из памяти.
+    ErrorCode m_lastError = ErrorCode::NoError;
     quint64 m_receivedBytes;
     quint64 m_sentBytes;
 };

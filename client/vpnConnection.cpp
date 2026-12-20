@@ -274,6 +274,10 @@ ErrorCode VpnConnection::lastError() const
     return ErrorCode::AndroidError;
 #endif
 
+    if (const ErrorCode startError = m_startError.load(); startError != ErrorCode::NoError) {
+        return startError;   // start() вернул ошибку: у самого протокола она не записана
+    }
+
     if (m_vpnProtocol.isNull()) {
         return ErrorCode::InternalError;
     }
@@ -288,6 +292,8 @@ Vpn::ConnectionState VpnConnection::connectionState() const
 
 void VpnConnection::connectToVpn(const QString &serverId, DockerContainer container, const QJsonObject &vpnConfiguration)
 {
+    m_startError = ErrorCode::NoError;   // новая попытка: ошибка запуска прошлой к ней не относится
+
     if (!m_appSettingsRepository || !m_serversRepository) {
         qCritical() << "VpnConnection::connectToVpn: repositories not initialized";
         setConnectionState(Vpn::ConnectionState::Error);
@@ -337,6 +343,7 @@ void VpnConnection::connectToVpn(const QString &serverId, DockerContainer contai
     createProtocolConnections();
 
     if (ErrorCode err = m_vpnProtocol->start(); err != ErrorCode::NoError) {
+        m_startError = err;   // до смены состояния: окно ошибки спросит код сразу по ней
         setConnectionState(Vpn::ConnectionState::Error);
         emit vpnProtocolError(err);
     }
@@ -528,8 +535,10 @@ void VpnConnection::reconnectToVpn() {
 
     setConnectionState(Vpn::ConnectionState::Reconnecting);
 
+    m_startError = ErrorCode::NoError;
     m_vpnProtocol->stop();
     if (ErrorCode err = m_vpnProtocol->start(); err != ErrorCode::NoError) {
+        m_startError = err;
         setConnectionState(Vpn::ConnectionState::Error);
         emit vpnProtocolError(err);
     }

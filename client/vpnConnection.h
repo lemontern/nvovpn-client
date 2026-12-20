@@ -8,6 +8,8 @@
 #include <QRemoteObjectNode>
 #include <QTimer>
 
+#include <atomic>
+
 #include "core/protocols/vpnProtocol.h"
 #include "core/utils/errorCodes.h"
 #include "core/utils/routeModes.h"
@@ -91,6 +93,10 @@ private:
 #endif
 
    Vpn::ConnectionState m_connectionState;
+   // 21.12.2026: ошибка, которую вернул start() протокола (служба не отвечает, ядро не запустилось). Протокол её
+   // у себя не записывает, поэтому lastError() раньше отдавал неинициализированное поле протокола — в окне ошибки
+   // стояло случайное число. Читается из потока интерфейса, пишется в потоке подключения.
+   std::atomic<ErrorCode> m_startError { ErrorCode::NoError };
 
    void createProtocolConnections();
 
