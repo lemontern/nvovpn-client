@@ -48,6 +48,7 @@ void ConnectionUiController::closeConnection()
 void ConnectionUiController::closeConnectionByUser()
 {
     m_userInitiatedClose = true;
+    emit userCloseRequested();   // до снятия туннеля: отложенные шаги восстановления должны быть отменены первыми
     closeConnection();
 }
 

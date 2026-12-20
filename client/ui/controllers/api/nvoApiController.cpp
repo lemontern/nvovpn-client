@@ -314,6 +314,7 @@ QString NvoApiController::lastProtocol() const { return m_lastProtocol; }
 int NvoApiController::awgWatchdogHintMs() const { return m_awgWatchdogHintMs; }
 bool NvoApiController::sessionProven() const { return m_sessionProven; }
 int NvoApiController::sessionWatchHintS() const { return m_sessionWatchHintS; }
+int NvoApiController::connectGeneration() const { return m_connectGen; }
 QString NvoApiController::userName() const { return m_userName; }
 QString NvoApiController::userEmail() const { return m_userEmail; }
 bool NvoApiController::hasSubscription() const { return m_hasSubscription; }
@@ -533,6 +534,9 @@ void NvoApiController::forgetPath(int serverId)
 void NvoApiController::connectViaNextPath()
 {
 #if !defined(Q_OS_ANDROID)
+    if (m_token.isEmpty()) {
+        return;   // 21.12.2026: человек вышел из аккаунта (или сессия истекла) — запасной путь ему не поднимаем
+    }
     const int idx = nextPathIndex();
     if (idx < 0) {
         return;
@@ -945,8 +949,8 @@ void NvoApiController::reconnectSamePath(bool afterDeath)
 #if defined(Q_OS_ANDROID)
     Q_UNUSED(afterDeath)
 #else
-    if (!canReconnectSamePath()) {
-        return;
+    if (!canReconnectSamePath() || m_token.isEmpty()) {
+        return;   // поднимать нечего либо некому: человек вышел из аккаунта (21.12.2026)
     }
     if (afterDeath) {
         // Связь у устройства есть, а путь молчал. Поднимаем его заново: зависшее соединение, перезапуск сервера. Серверу
@@ -1217,8 +1221,27 @@ void NvoApiController::postNextConnectionEvent()
     });
 }
 
+// 21.12.2026: действие человека отменяет то, что приложение собиралось сделать само. Раньше
+// отложенные шаги (следующий путь через 1,2 с, уход на VLESS, другой сервер в «Авто») и ответы /connect, пришедшие
+// позже, смотрели только на флаг оркестратора, а действие человека его не сбрасывало: «Отключить» в паузе перебора
+// заканчивалось поднятым следующим путём, выход из аккаунта — туннелем у вышедшего, «Подключить» — двумя подъёмами.
+void NvoApiController::bumpConnectGeneration()
+{
+    ++m_connectGen;
+    emit connectGenerationChanged();
+}
+
+void NvoApiController::cancelConnectAttempt()
+{
+    m_inFailover = false;
+    m_failoverQueue.clear();
+    setBusy(false);   // ответ /connect, если он ещё в пути, будет отброшен и состояние «занято» сам не снимет
+    bumpConnectGeneration();
+}
+
 void NvoApiController::connectToSelected()
 {
+    bumpConnectGeneration();   // новая попытка: шаги и ответы прежней к ней не относятся
     // Новая попытка по нажатию или автозапуску: переход на запасной путь, не доведённый прошлой попыткой
     // (человек отключился раньше), к ней не относится — иначе её успех ушёл бы на сервер событием switch.
     m_switchFromPath.clear();
@@ -1474,6 +1497,13 @@ void NvoApiController::setToken(const QString &token)
         m_eventQueue.clear();   // события подключения прежнего входа под другим аккаунтом не отправляем
     }
     m_token = token;
+    if (wasAuth && token.isEmpty()) {
+        // 21.12.2026: выход из аккаунта или истёкшая сессия — незавершённая попытка подключения, перебор серверов
+        // и отложенные шаги восстановления отменяются: туннель у вышедшего человека подниматься не должен.
+        m_inFailover = false;
+        m_failoverQueue.clear();
+        bumpConnectGeneration();
+    }
     m_tokenSaveTimer->stop();
     m_tokenNoticeTimer->stop();
     if (m_settings) {
@@ -1910,10 +1940,17 @@ void NvoApiController::requestConfig(int serverId, const QString &protocol)
     const int startBase = m_apiBaseIdx;
     const QJsonObject body { { "server_id", serverId }, { "protocol", protocol },
                              { "device_name", deviceName() } };
+    const int gen = m_connectGen;
     QNetworkReply *reply = m_nam->post(makeRequest(QStringLiteral("/connect"), true),
                                        QJsonDocument(body).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, serverId, protocol, startBase]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, serverId, protocol, startBase, gen]() {
         reply->deleteLater();
+        if (gen != m_connectGen) {
+            // 21.12.2026: пока шёл запрос, человек отключился, вышел из аккаунта или начал новую попытку. Этот ответ
+            // уже ничей: туннель по нему не поднимаем, перебор серверов не продолжаем, «занято» ведёт новая попытка.
+            qInfo() << "NvoApiController: ответ /connect отброшен — попытка отменена или заменена новой";
+            return;
+        }
         const int status = httpStatus(reply);
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
 

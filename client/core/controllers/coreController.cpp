@@ -411,6 +411,19 @@ void CoreController::initControllers()
 
     initSessionSentinel();
 
+    // 21.12.2026: человек нажал «Подключить» или «Отключить» (окно, трей), вышел из аккаунта, либо
+    // сессия истекла — всё, что оркестратор собирался сделать сам (следующий путь, уход на VLESS, другой сервер,
+    // шаги сторожа), отменяется. Отложенные вызовы сверяют поколение попытки и после его смены не срабатывают.
+    connect(m_connectionUiController, &ConnectionUiController::userCloseRequested, m_nvoApiController,
+            &NvoApiController::cancelConnectAttempt);
+    connect(m_nvoApiController, &NvoApiController::connectGenerationChanged, this, [this]() {
+        m_stealthWatchdog->stop();
+        m_stealthFallbackPending = false;
+        m_recoveryChain = false;
+        m_awgTunnelWasUp = false;   // прежний туннель к новой попытке не относится; обрывом его снятие считать нельзя
+        m_sessionSentinel->disarm();
+    });
+
     // NvoVPN connect-оркестрация: готовый awg .conf (или vless:// при фолбеке/Stealth) из POST /connect →
     // движок коннекта Amnezia. Держим ровно один сервер: удаляем прежние, импортируем свежий, подключаем.
     connect(m_nvoApiController, &NvoApiController::configReady, this,
@@ -426,6 +439,10 @@ void CoreController::initControllers()
                 // Прежний туннель сейчас будет снесён ради нового: разрыв запланированный,
                 // принимать его за обрыв связи нельзя (иначе смена страны уводила бы на VLESS).
                 m_awgTunnelWasUp = false;
+                // 21.12.2026: отметка прошлого «Отключить» к новой попытке не относится. Она снималась только при обрыве
+                // AmneziaWG; после отключения с VLESS оставалась висеть, и первый настоящий обрыв AmneziaWG в следующей
+                // сессии принимался за действие человека — без ухода на VLESS и без события.
+                m_connectionUiController->takeUserInitiatedClose();
                 while (m_serversController->getServersCount() > 0) {
                     m_serversController->removeServer(m_serversController->getServerId(0));
                 }
@@ -490,8 +507,12 @@ void CoreController::handleDeadTunnel(bool tunnelDown)
             m_nvoApiController->connectAfterDeadTunnel();
         } else {
             m_connectionUiController->closeConnection();
-            QTimer::singleShot(kStealthRouteRestoreMs, this, [this]() {
-                m_nvoApiController->connectAfterDeadTunnel();
+            const int gen = m_nvoApiController->connectGeneration();
+            QTimer::singleShot(kStealthRouteRestoreMs, this, [this, gen]() {
+                // 21.12.2026: за паузу человек мог отключиться, выйти из аккаунта или подключиться сам — тогда не лезем.
+                if (gen == m_nvoApiController->connectGeneration()) {
+                    m_nvoApiController->connectAfterDeadTunnel();
+                }
             });
         }
     } else {
@@ -666,10 +687,12 @@ void CoreController::startStealthFallback()
 
     m_connectionUiController->closeConnection();
 
-    QTimer::singleShot(kStealthRouteRestoreMs, this, [this]() {
-        // Флаг мог сброситься, если за эту паузу пришёл новый конфиг (пользователь нажал «Подключить»
-        // сам) — тогда отложенный фолбек отменяется, чтобы не перебивать свежую попытку.
-        if (!m_stealthFallbackPending) {
+    const int gen = m_nvoApiController->connectGeneration();
+    QTimer::singleShot(kStealthRouteRestoreMs, this, [this, gen]() {
+        // За эту паузу человек мог нажать «Подключить» или «Отключить» либо выйти из аккаунта: поколение попытки
+        // сменилось, флаг сброшен — отложенный фолбек отменяется (21.12.2026: раньше отменяло только «Подключить»,
+        // и только если ответ сервера успевал прийти до таймера).
+        if (!m_stealthFallbackPending || gen != m_nvoApiController->connectGeneration()) {
             return;
         }
         m_stealthFallbackPending = false;
@@ -690,9 +713,11 @@ void CoreController::startPathFallback()
 
     m_connectionUiController->closeConnection();
 
-    QTimer::singleShot(kStealthRouteRestoreMs, this, [this]() {
-        // За паузу человек мог сам нажать «Подключить» (пришёл новый конфиг, флаг сброшен) — его попытку не перебиваем.
-        if (!m_stealthFallbackPending) {
+    const int gen = m_nvoApiController->connectGeneration();
+    QTimer::singleShot(kStealthRouteRestoreMs, this, [this, gen]() {
+        // За паузу человек мог нажать «Подключить» или «Отключить» либо выйти из аккаунта (поколение попытки сменилось,
+        // флаг сброшен) — следующий путь не поднимаем.
+        if (!m_stealthFallbackPending || gen != m_nvoApiController->connectGeneration()) {
             return;
         }
         m_stealthFallbackPending = false;

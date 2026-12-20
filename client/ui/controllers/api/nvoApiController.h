@@ -85,6 +85,9 @@ public:
     bool sessionProven() const;                 // с последнего нажатия «Подключить» туннель уже проходил пробу (фаза «session»)
     int sessionWatchHintS() const;              // подсказка сервера session_watch_s из последнего /connect: секунд между пробами; 0 или -1 (поля нет) — не сторожить
     bool canReconnectSamePath() const;          // есть ли что поднимать заново: VLESS и его конфигурация на руках
+    // 21.12.2026: поколение попытки подключения. Меняется, когда человек нажал «Подключить» или «Отключить», вышел из
+    // аккаунта или сессия истекла. Отложенные шаги восстановления запоминают его при постановке и сверяют при срабатывании.
+    int connectGeneration() const;
 
 public slots:
     void setOnboardingDone();
@@ -95,6 +98,7 @@ public slots:
     void refreshUser();
     void requestConfig(int serverId, const QString &protocol = QStringLiteral("amneziawg")); // POST /connect → сигнал configReady
     void connectToSelected();                   // выбранный сервер или Авто → requestConfig
+    void cancelConnectAttempt();                // 21.12.2026: человек отключился сам — незавершённая попытка и перебор отменяются
     void connectToSelectedAuto();               // то же, но помечает попытку как АВТО-коннект при старте (ошибку не показываем)
     bool takeAutoConnectFlag();                 // была ли текущая попытка авто-коннектом (возвращает и СБРАСЫВАЕТ флаг)
     void clearAutoConnectFlag();                // сбросить флаг (напр. при успешном подключении)
@@ -178,6 +182,7 @@ signals:
     void tunnelProbeFinished(bool alive);       // проба туннеля: false = «Подключено», но данные не идут (мёртвый туннель)
     void sessionProbeFinished(bool alive);      // 12.12.2026: то же для пробы сторожа посреди сессии (probeTunnel(…, true))
     void directProbeFinished(bool online);      // 12.12.2026: проверка обычной сетью при снятом туннеле (probeDirect)
+    void connectGenerationChanged();            // 21.12.2026: начата новая попытка либо текущая отменена (см. connectGeneration)
 
     // Промокод (/promo/redeem): granted → успех; иначе показываем готовый message бэкенда
     // (reason: already_active | code_invalid | code_used | code_empty | email_unverified | disposable).
@@ -332,6 +337,8 @@ private:
     // Авто-failover (ТЗ §12.6): в режиме «Авто» перебираем рабочие ноды молча.
     QList<int> m_failoverQueue;
     bool m_inFailover = false;
+    int m_connectGen = 0;                        // 21.12.2026: поколение попытки подключения (connectGeneration)
+    void bumpConnectGeneration();
 
     // Google-вход через polling (без deep-link): открываем браузер, опрашиваем /auth/poll по ds.
     QTimer *m_googlePollTimer = nullptr;

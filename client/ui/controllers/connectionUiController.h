@@ -50,6 +50,9 @@ public slots:
 
 signals:
     void connectionStateChanged();
+    // 21.12.2026: человек сам отключается (кнопка в окне, «Disconnect» в трее, выход из аккаунта). Оркестратор по
+    // этому сигналу отменяет всё, что собиралось поднять туннель заново (запасной путь, уход на VLESS, другой сервер).
+    void userCloseRequested();
 
     void connectionErrorOccurred(ErrorCode errorCode);
 

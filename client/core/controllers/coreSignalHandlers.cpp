@@ -440,8 +440,11 @@ void CoreSignalHandlers::initNotificationHandler()
     connect(m_coreController->m_notificationHandler, &NotificationHandler::raiseRequested, m_coreController->m_pageController, &PageController::raiseMainWindow);
     connect(m_coreController->m_notificationHandler, &NotificationHandler::connectRequested, m_coreController->m_connectionUiController,
             static_cast<void (ConnectionUiController::*)()>(&ConnectionUiController::openConnection));
+    // 21.12.2026: «Disconnect» из трея — такое же осознанное отключение, как кнопка в окне. Шло без
+    // отметки: рабочий AmneziaWG после него считался оборвавшимся (ложные tunnel_dead и switch, уход на VLESS),
+    // а в паузе перебора путей отключение не отменяло подъём следующего пути.
     connect(m_coreController->m_notificationHandler, &NotificationHandler::disconnectRequested, m_coreController->m_connectionUiController,
-            &ConnectionUiController::closeConnection);
+            &ConnectionUiController::closeConnectionByUser);
     connect(m_coreController, &CoreController::translationsUpdated, m_coreController->m_notificationHandler, &NotificationHandler::onTranslationsUpdated);
 
     auto* trayHandler = qobject_cast<SystemTrayNotificationHandler*>(m_coreController->m_notificationHandler);
