@@ -509,25 +509,20 @@ void CoreController::handleDeadTunnel(bool tunnelDown)
 
 // ---- Сторож живости VLESS посреди сессии (12.12.2026). Автомат и его описание — SessionSentinel. ----
 
-// Где сторож работает: настольные сборки со службой (Windows, Linux, macOS) — по умолчанию; сервер может выключить
-// его (session_watch_s = 0) или задать свой интервал проб. macOS с сетевым расширением — только по слову сервера:
-// снятие и подъём туннеля там идут через систему, на устройствах это не проверено. Android и iOS — никогда: на
-// Android живость ведёт служба, на iOS приложение в фоне спит, и сторожить должно не оно.
+// Где сторож работает: только по слову сервера — session_watch_s > 0 в ответе /connect (число — интервал проб).
+// Поля нет или оно 0 — сторож выключен на всех платформах. 21.12.2026: проверка «обычной сетью»
+// сейчас снимает туннель вместе с kill switch, и до подъёма трафик всех программ идёт с настоящего адреса; пока
+// проверка не переделана (перезапуск одного ядра при живом TUN и фильтрах), сервер это поле не присылает, и
+// включиться сам сторож не должен ни на одной сборке. Android и iOS — никогда: на Android живость ведёт служба,
+// на iOS приложение в фоне спит, и сторожить должно не оно.
 bool CoreController::sessionSentinelApplies() const
 {
 #if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
     return false;
 #else
-    const int hint = m_nvoApiController->sessionWatchHintS();
-#if defined(AMNEZIA_DESKTOP)
-    if (hint == 0) {
+    if (m_nvoApiController->sessionWatchHintS() <= 0) {
         return false;
     }
-#else
-    if (hint <= 0) {
-        return false;
-    }
-#endif
     return m_nvoApiController->lastProtocol() == QStringLiteral("vless") && m_nvoApiController->canReconnectSamePath();
 #endif
 }

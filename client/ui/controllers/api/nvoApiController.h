@@ -83,7 +83,7 @@ public:
     int awgWatchdogHintMs() const;              // 07.10.2026: подсказка сервера awg_watchdog_ms из последнего /connect (0 — нет)
     // 12.12.2026: сторож живости посреди сессии (SessionSentinel; Windows, macOS, Linux)
     bool sessionProven() const;                 // с последнего нажатия «Подключить» туннель уже проходил пробу (фаза «session»)
-    int sessionWatchHintS() const;              // подсказка сервера session_watch_s из последнего /connect: секунд между пробами; 0 — не сторожить; -1 — нет
+    int sessionWatchHintS() const;              // подсказка сервера session_watch_s из последнего /connect: секунд между пробами; 0 или -1 (поля нет) — не сторожить
     bool canReconnectSamePath() const;          // есть ли что поднимать заново: VLESS и его конфигурация на руках
 
 public slots:
