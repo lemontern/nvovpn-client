@@ -31,6 +31,10 @@ namespace {
     // Сколько ждать после разрыва мёртвого awg-туннеля, прежде чем идти на бэкенд за VLESS-конфигом.
     // Замер на macOS: система возвращает дефолтный маршрут с utun на физический интерфейс за <1 сек.
     constexpr int kStealthRouteRestoreMs = 1200;
+    // 21.12.2026: об одной неудаче пути движок может сообщить дважды подряд (состояние Error от протокола и от слоя
+    // подключения). Второй сигнал в пределах этого срока — отголосок первого, а не ошибка следующего пути: тот
+    // поднимается только через kStealthRouteRestoreMs.
+    constexpr int kPathErrorEchoMs = 600;
 
     // Детектор «мёртвого туннеля»: пауза после «Подключено» перед активной пробой живости.
     constexpr int kTunnelProbeDelayMs = 2500;
@@ -424,6 +428,7 @@ void CoreController::initControllers()
         m_stealthFallbackPending = false;
         m_recoveryChain = false;
         m_awgTunnelWasUp = false;   // прежний туннель к новой попытке не относится; обрывом его снятие считать нельзя
+        m_pathErrorClock.invalidate();
         m_sessionSentinel->disarm();
     });
 
@@ -529,6 +534,37 @@ void CoreController::handleDeadTunnel(bool tunnelDown)
             tr("Соединение установлено, но данные не проходят — вероятно, ваша сеть блокирует VPN. "
                "Попробуйте другой сервер или другую сеть."));
     }
+}
+
+// 21.12.2026: путь VLESS не поднялся — движок сообщил об ошибке (не запустилось ядро, занят TUN, не разобрана
+// конфигурация пути). Раньше на этом попытка кончалась: connect_fail и окно ошибки, остальные пути сервера не
+// пробовались, хотя служба Android в таком случае идёт к следующему кандидату. Теперь идём и мы — тем же порядком, что
+// после неудачной пробы (startPathFallback): снять то, что успело подняться, дождаться маршрута, поднять следующий путь.
+// Другой сервер в «Авто» из-за ошибки движка не пробуем: такая ошибка обычно говорит об устройстве, а не о сервере,
+// и перебор серверов только отложил бы сообщение человеку. AmneziaWG сюда не относится: с него на VLESS уводит
+// сторож рукопожатия. На Android hasNextPath() всегда false — пути там ведёт служба.
+// Список путей сервера живёт и после отключения, поэтому идём дальше, только если ошибка относится к туннелю,
+// который мы сейчас поднимаем или держим: она пришла сменой состояния из «подключается», «подключено» или
+// «переподключается», человек не нажимал «Отключить» и не вышел из аккаунта. Иначе запоздалая ошибка от снятия
+// туннеля подняла бы следующий путь уже после того, как человек отключился.
+bool CoreController::continueAfterPathError(int errorCode)
+{
+    if (m_pathErrorClock.isValid() && m_pathErrorClock.elapsed() < kPathErrorEchoMs) {
+        return true;   // отголосок той же неудачи — следующий путь уже на подходе
+    }
+    if (!m_connectionUiController->errorAfterActiveState() || m_connectionUiController->userInitiatedClosePending()
+            || !m_nvoApiController->isAuthenticated()) {
+        return false;
+    }
+    if (m_stealthFallbackPending || m_nvoApiController->serviceSwitching()
+            || m_nvoApiController->lastProtocol() != QStringLiteral("vless") || !m_nvoApiController->hasNextPath()) {
+        return false;
+    }
+    m_nvoApiController->reportPathError(errorCode);
+    m_recoveryChain = true;
+    m_pathErrorClock.start();
+    startPathFallback();
+    return true;
 }
 
 // ---- Сторож живости VLESS посреди сессии (12.12.2026). Автомат и его описание — SessionSentinel. ----

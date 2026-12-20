@@ -134,6 +134,7 @@ public slots:
     void reportTunnelUp();                      // «Подключено»: запоминаем время подъёма; само событие tunnel_up уйдёт после пробы
     void reportTunnelDead(const QString &reason); // туннель поднят, но данные не идут, или оборвался сам: tunnel_dead
     void reportConnectFail(const QString &reason); // попытка закончилась без рабочего туннеля: connect_fail
+    void reportPathError(int errorCode);        // 21.12.2026: путь VLESS не поднялся, оркестратор идёт к следующему — итога попытки ещё нет
     void reportTunnelError(int errorCode);      // движок подключения вернул ошибку: connect_fail, если за ней не последует запасной путь
     void flushConnectionEvents();               // проба прошла, данные идут: tunnel_up (или switch ok) и отправка очереди
     bool handleDeepLink(const QString &url);    // nvovpn://login?code=XXXX → loginByCode
@@ -318,6 +319,7 @@ private:
     void resetPathChain();
     QList<QPair<QString, QString>> m_pathCandidates; // (путь, vless://) в порядке сервера
     QStringList m_pathTried;                     // пути, которые в этой цепочке уже поднимали
+    bool m_chainEngineError = false;             // в этой цепочке путь отпал из-за ошибки движка, а не пробы (reportPathError)
     int m_pathSwitches = 0;                      // переходов на запасной путь с последнего нажатия «Подключить»
     QString m_pathServerName;                    // имя сервера для configReady запасного пути
     // С какого пути цепочка началась: он идёт в поле proto каждого её switch (так же считает служба Android:

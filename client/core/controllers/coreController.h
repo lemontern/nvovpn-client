@@ -2,6 +2,7 @@
 #define CORECONTROLLER_H
 
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QObject>
 #include <QQmlContext>
 #include <QThread>
@@ -253,6 +254,10 @@ private:
     // Туннель «подключён», а данные не идут: следующий путь, следующий сервер («Авто») либо честный статус.
     // tunnelDown — туннель уже снят (его снял сторож живости, чтобы проверить сеть): снимать и ждать маршрут не нужно.
     void handleDeadTunnel(bool tunnelDown);
+    // 21.12.2026: движок сообщил об ошибке на пути VLESS. true — у сервера есть ещё пути, следующий уже поднимается,
+    // ошибку человеку показывать рано; false — продолжать нечем, вызывающий сообщает об ошибке как раньше.
+    bool continueAfterPathError(int errorCode);
+    QElapsedTimer m_pathErrorClock;   // когда ушли к следующему пути из-за ошибки: повторный сигнал той же ошибки глотаем
 
     // 12.12.2026: сторож живости VLESS посреди сессии (Windows, macOS, Linux; автомат — SessionSentinel).
     SessionSentinel* m_sessionSentinel = nullptr;

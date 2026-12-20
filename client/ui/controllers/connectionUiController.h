@@ -31,6 +31,11 @@ public:
     // Забирает отметку «отключение запросил пользователь», сбрасывая её: следующий разрыв,
     // если он случится сам по себе, снова будет считаться обрывом связи.
     bool takeUserInitiatedClose();
+    // 21.12.2026: человек нажал «Отключить», и новой попытки с тех пор не было (отметку не забирает).
+    bool userInitiatedClosePending() const { return m_userInitiatedClose; }
+    // 21.12.2026: верно только внутри обработчика connectionErrorOccurred: ошибка пришла сменой состояния туннеля,
+    // который поднимался или работал (а не отказом ещё до подъёма и не повтором прежнего состояния).
+    bool errorAfterActiveState() const { return m_errorAfterActiveState; }
 
 public slots:
     void toggleConnection();
@@ -72,6 +77,7 @@ private:
     bool m_isConnected = false;
     bool m_isConnectionInProgress = false;
     bool m_userInitiatedClose = false;
+    bool m_errorAfterActiveState = false;
     QString m_connectionStateText = tr("Connect");
 
     Vpn::ConnectionState m_state;

@@ -91,6 +91,13 @@ void CoreSignalHandlers::initAllHandlers()
 void CoreSignalHandlers::initErrorMessagesHandler()
 {
     connect(m_coreController->m_connectionUiController, &ConnectionUiController::connectionErrorOccurred, this, [this](ErrorCode errorCode) {
+        // 21.12.2026: не поднялся один путь VLESS, а у сервера есть ещё пути — оркестратор уже поднимает следующий.
+        // Ошибку человеку не показываем и итог попытки не сообщаем: они будут, если не заработает ни один путь.
+        // Отметку авто-старта не трогаем — она относится ко всей попытке, а не к одному пути.
+        if (m_coreController->continueAfterPathError(static_cast<int>(errorCode))) {
+            m_coreController->m_connectionController->setConnectionState(Vpn::ConnectionState::Disconnected);
+            return;
+        }
         // Авто-коннект при старте иногда падает по гонке инициализации (ручной коннект секундой позже
         // уже работает), а на Android ЛЮБАЯ ошибка коннекта — это generic «ErrorCode 1000». Не пугаем
         // пользователя этим диалогом на каждом запуске: если упавшая попытка была авто-стартовой —

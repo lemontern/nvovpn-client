@@ -529,6 +529,7 @@ bool NvoApiController::hasNextPath() const
 void NvoApiController::resetPathChain()
 {
     m_pathTried.clear();
+    m_chainEngineError = false;
     m_chainFromPath.clear();
     m_chainReason.clear();
     m_chainPhase.clear();
@@ -776,6 +777,7 @@ void NvoApiController::publishServiceExtras(const QJsonObject &root, int serverI
     m_pathServerName = serverName;
     m_serverFirstPath = currentPath;
     m_pathTried.clear();
+    m_chainEngineError = false;
 #endif
 
     QJsonArray candidates;
@@ -1085,7 +1087,8 @@ bool NvoApiController::finishSwitch(bool ok)
             // Запоминаем только по итогам первичного подключения: путь, умерший посреди сессии, мог умереть из-за
             // пропавшей сети устройства, и менять из-за этого порядок путей нельзя. И только если первый путь сервера
             // в этой цепочке действительно пробовали: удача на пути, с которого начали по памяти, о первом пути
-            // сервера ничего нового не говорит.
+            // сервера ничего нового не говорит. Цепочка, в которой путь отпал из-за ошибки движка, тоже не наблюдение:
+            // такая ошибка говорит о самом устройстве (движок, TUN), а не о том, что путь перекрыт.
             bool known = false;
             for (const auto &c : m_pathCandidates) {
                 known = known || (c.first == m_currentPath);
@@ -1093,7 +1096,8 @@ bool NvoApiController::finishSwitch(bool ok)
             bool confirmed = false;
             if (m_currentPath == m_serverFirstPath || !known) {
                 forgetPath(m_lastConnectServerId);
-            } else if (m_switchPhase == QStringLiteral("connect") && m_pathTried.contains(m_serverFirstPath)) {
+            } else if (m_switchPhase == QStringLiteral("connect") && m_pathTried.contains(m_serverFirstPath)
+                       && !m_chainEngineError) {
                 confirmed = rememberPath(m_lastConnectServerId, m_currentPath);
             }
             // Прямой путь в этой цепочке пробовали, а заработал путь через CDN — запоминаем за сервером, что прямой
@@ -1163,6 +1167,21 @@ void NvoApiController::reportConnectFail(const QString &reason)
     queueConnectionEvent(QStringLiteral("connect_fail"), fields);
     // Туннеля нет или его сейчас снимают: запрос пойдёт обычной сетью, когда вернётся маршрут.
     QTimer::singleShot(kEventAfterTeardownMs, this, &NvoApiController::postNextConnectionEvent);
+}
+
+// 21.12.2026: движок сообщил об ошибке на пути VLESS, а у сервера есть ещё пути, и оркестратор идёт к следующему
+// (раньше ошибка одного пути заканчивала попытку). Итог попытки ещё не известен, поэтому connect_fail не шлём:
+// неудавшийся переход закрываем (switch ok=false); рабочий туннель, оборвавшийся ошибкой, объявляем мёртвым
+// (tunnel_dead с причиной tunnel_error_N); путь, который не поднялся вовсе, станет началом цепочки с той же причиной —
+// сервер увидит её в событии switch.
+void NvoApiController::reportPathError(int errorCode)
+{
+    const QString reason = QStringLiteral("tunnel_error_%1").arg(errorCode);
+    reportTunnelDead(reason);
+    if (m_lastDeadReason.isEmpty() && m_chainFromPath.isEmpty()) {
+        m_lastDeadReason = reason;   // путь не поднимался: tunnel_dead ему не положен, причина нужна началу цепочки
+    }
+    m_chainEngineError = true;
 }
 
 void NvoApiController::reportTunnelError(int errorCode)

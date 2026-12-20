@@ -73,6 +73,11 @@ ErrorCode ConnectionUiController::getLastConnectionError()
 
 void ConnectionUiController::onConnectionStateChanged(Vpn::ConnectionState state)
 {
+    // 21.12.2026: из какого состояния пришли — по нему оркестратор отличает ошибку поднимавшегося или работавшего
+    // туннеля от ошибки, пришедшей при снятии туннеля либо повторно (см. errorAfterActiveState()).
+    const Vpn::ConnectionState previous = m_state;
+    const bool wasActive = previous == Vpn::ConnectionState::Connecting || previous == Vpn::ConnectionState::Connected
+            || previous == Vpn::ConnectionState::Reconnecting || previous == Vpn::ConnectionState::Preparing;
     m_state = state;
 
     m_isConnected = false;
@@ -113,13 +118,17 @@ void ConnectionUiController::onConnectionStateChanged(Vpn::ConnectionState state
     case Vpn::ConnectionState::Error: {
         m_isConnectionInProgress = false;
         m_connectionStateText = tr("Connect");
+        m_errorAfterActiveState = wasActive;
         emit connectionErrorOccurred(getLastConnectionError());
+        m_errorAfterActiveState = false;
         break;
     }
     case Vpn::ConnectionState::Unknown: {
         m_isConnectionInProgress = false;
         m_connectionStateText = tr("Connect");
+        m_errorAfterActiveState = wasActive;
         emit connectionErrorOccurred(getLastConnectionError());
+        m_errorAfterActiveState = false;
         break;
     }
     }
