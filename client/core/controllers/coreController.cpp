@@ -549,6 +549,16 @@ void CoreController::handleDeadTunnel(bool tunnelDown)
 // туннеля подняла бы следующий путь уже после того, как человек отключился.
 bool CoreController::continueAfterPathError(int errorCode)
 {
+#if defined(Q_OS_IOS) || defined(MACOS_NE)
+    // На iOS и macOS движок VLESS работает внутри сетевого расширения: его сбой приходит сменой статуса туннеля,
+    // а не состоянием «ошибка». «Ошибку» (и «неизвестно») здесь сообщает только система: человек отказал в
+    // разрешении на конфигурацию VPN, профиль VPN удалён или не сохранился, туннель не стартовал. К пути это не
+    // относится: следующий путь упёрся бы в то же самое, а запрос разрешения появился бы снова сразу после отказа.
+    // Поэтому здесь ошибка всегда заканчивает попытку, как раньше.
+    Q_UNUSED(errorCode)
+    Q_UNUSED(kPathErrorEchoMs)
+    return false;
+#else
     if (m_pathErrorClock.isValid() && m_pathErrorClock.elapsed() < kPathErrorEchoMs) {
         return true;   // отголосок той же неудачи — следующий путь уже на подходе
     }
@@ -565,6 +575,7 @@ bool CoreController::continueAfterPathError(int errorCode)
     m_pathErrorClock.start();
     startPathFallback();
     return true;
+#endif
 }
 
 // ---- Сторож живости VLESS посреди сессии (12.12.2026). Автомат и его описание — SessionSentinel. ----
