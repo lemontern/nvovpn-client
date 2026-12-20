@@ -123,6 +123,9 @@ namespace
     constexpr char CONNECT_COUNT_KEY[] = "Conf/nvoConnectCount";
     constexpr char REVIEW_ASKED_KEY[] = "Conf/nvoReviewAsked";
     constexpr char STEALTH_MODE_KEY[] = "Conf/nvoStealthMode";
+    // 21.12.2026: выбранная страна (сервер) запоминается — раньше после перезапуска и обновления выбор
+    // сбрасывался на «Авто». Ключа нет = «Авто».
+    constexpr char SELECTED_SERVER_KEY[] = "Conf/nvoSelectedServerId";
     // 05.10.2026 (тикет 353): последний известный статус подписки — чтобы при недоступном API (МТС режет хосты)
     // главный экран не показывал «Подписка неактивна» человеку с оплаченной подпиской. Источник истины — сервер.
     constexpr char HAS_SUB_KEY[] = "Conf/nvoHasSubscription";
@@ -220,6 +223,7 @@ NvoApiController::NvoApiController(SecureQSettings *settings, NvoServersModel *s
         m_onboardingDone = m_settings->value(QString::fromLatin1(ONBOARDING_KEY), false).toBool();
         m_favoriteCountries = m_settings->value(QString::fromLatin1(FAVORITES_KEY)).toStringList();
         m_stealthMode = m_settings->value(QString::fromLatin1(STEALTH_MODE_KEY), 1).toInt();
+        m_selectedServerId = m_settings->value(QString::fromLatin1(SELECTED_SERVER_KEY), -1).toInt();
         if (!m_token.isEmpty()) {
             m_hasSubscription = m_settings->value(QString::fromLatin1(HAS_SUB_KEY), false).toBool();
         }
@@ -337,6 +341,13 @@ void NvoApiController::setSelectedServerId(int serverId)
 {
     if (m_selectedServerId != serverId) {
         m_selectedServerId = serverId;
+        if (m_settings) {
+            if (serverId >= 0) {
+                m_settings->setValue(QString::fromLatin1(SELECTED_SERVER_KEY), serverId);
+            } else {
+                m_settings->remove(QString::fromLatin1(SELECTED_SERVER_KEY));
+            }
+        }
         emit selectedServerChanged();
     }
 }
@@ -1177,6 +1188,13 @@ void NvoApiController::refreshServers()
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
         if (m_serversModel) {
             m_serversModel->updateModel(root.value(QStringLiteral("servers")).toArray());
+            // Запомненного сервера в свежем списке нет (убран или для этой сети список другой) — «Авто»,
+            // иначе подключение упиралось бы в отказ сервера. Пустой список выбор не сбрасывает:
+            // серверов нет вовсе (например, подписка кончилась), и выбор пригодится, когда они вернутся.
+            if (m_selectedServerId >= 0 && m_serversModel->count() > 0
+                && m_serversModel->indexOfServerId(m_selectedServerId) < 0) {
+                setSelectedServerId(-1);
+            }
         }
         emit serversUpdated();
     });
