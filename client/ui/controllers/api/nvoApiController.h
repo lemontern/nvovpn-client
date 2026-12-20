@@ -334,7 +334,7 @@ private:
     bool networkProvenRecently() const;
     int m_sessionWatchHintS = -1;
     QString rememberedPath(int serverId) const;
-    void rememberPath(int serverId, const QString &path);
+    bool rememberPath(int serverId, const QString &path);   // true — память пути подтверждена повторным наблюдением
     void forgetPath(int serverId);
 
     // Авто-failover (ТЗ §12.6): в режиме «Авто» перебираем рабочие ноды молча.

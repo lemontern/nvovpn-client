@@ -161,6 +161,7 @@ namespace
     constexpr int kPathSwitchMax = 12;
     // Пока у сервера есть ещё не испробованные пути, мёртвый путь незачем ждать 13 с: один круг пробы на 5 с.
     // Ошибочное «мёртв» здесь стоит одного перехода на соседний путь; последнему пути достаётся обычная терпеливая проба.
+    // Долгих последствий у одного такого вердикта нет: память пути после него — на час (см. kGoodPathProvisionalTtlSec).
     constexpr int kQuickProbeTimeoutMs = 5000;
     constexpr int kProbeTimeoutMs = 6000;
     // В ускоренном круге нейтральную цель спрашиваем, только если API не ответил за это время (или уже отказал):
@@ -172,7 +173,41 @@ namespace
     constexpr qint64 kNetworkProvenTtlMs = 90000;
     // Память удачного запасного пути сервера. Сутки — потом снова пробуем порядок сервера: сети и блокировки меняются.
     constexpr qint64 kGoodPathTtlSec = 24 * 3600;
+    // 21.12.2026: одному наблюдению верим час, повторному — сутки. Вердикт «путь мёртв» при первичном подключении
+    // выносит ускоренная проба (один круг, 5 с): на медленной или теряющей пакеты сети она ошибается, и одна такая ошибка
+    // не должна на сутки менять порядок путей, а тем более на 14 дней отключать AmneziaWG (метка «только CDN»).
+    // Первое наблюдение «первый путь сервера мёртв, запасной жив» даёт предварительную память на час. Когда она
+    // истечёт, порядок сервера пробуется снова; если итог тот же — память подтверждена. Прежнее наблюдение старше
+    // kGoodPathConfirmSec подтверждением не считается.
+    constexpr qint64 kGoodPathProvisionalTtlSec = 3600;
+    constexpr qint64 kGoodPathConfirmSec = 7 * 24 * 3600;
     QString goodPathKey(int serverId) { return QStringLiteral("Conf/nvoGoodPath/%1").arg(serverId); }
+
+    // Запись памяти пути: «<время, с>|<путь>» — подтверждённая, «<время, с>|<путь>|p» — предварительная. Прежние сборки
+    // писали только первый вид; запись с «|p» они читают как путь, которого у сервера нет, и идут по порядку сервера.
+    struct GoodPath {
+        qint64 ageSec = -1;   // меньше нуля — записи нет либо она испорчена
+        QString path;
+        bool provisional = false;
+        bool valid() const { return ageSec >= 0 && ageSec < (provisional ? kGoodPathProvisionalTtlSec : kGoodPathTtlSec); }
+    };
+    GoodPath parseGoodPath(const QString &raw)
+    {
+        GoodPath r;
+        const QStringList f = raw.split(QLatin1Char('|'));
+        if (f.size() < 2 || f.size() > 3 || (f.size() == 3 && f.at(2) != QStringLiteral("p"))) {
+            return r;
+        }
+        const qint64 ts = f.at(0).toLongLong();
+        const qint64 age = QDateTime::currentSecsSinceEpoch() - ts;
+        if (ts <= 0 || age < 0 || f.at(1).isEmpty() || f.at(1).size() > 20) {
+            return r;
+        }
+        r.ageSec = age;
+        r.path = f.at(1);
+        r.provisional = (f.size() == 3);
+        return r;
+    }
 
     int httpStatus(QNetworkReply *reply)
     {
@@ -494,34 +529,35 @@ void NvoApiController::resetPathChain()
     m_chainPhase.clear();
 }
 
-// Память удачного пути: «<время, с>|<путь>». Время не обновляем, пока путь тот же, — через сутки порядок сервера
-// получает новую попытку, даже если запомненный путь всё это время работал.
+// Память удачного пути (вид записи — см. parseGoodPath). Время не обновляем, пока запись действует, — когда её срок
+// выйдет, порядок сервера получает новую попытку, даже если запомненный путь всё это время работал.
 QString NvoApiController::rememberedPath(int serverId) const
 {
     if (serverId < 0) {
         return QString();
     }
-    const QString raw = m_settings->value(goodPathKey(serverId)).toString();
-    const int sep = raw.indexOf(QLatin1Char('|'));
-    if (sep <= 0) {
-        return QString();
-    }
-    const qint64 ts = raw.left(sep).toLongLong();
-    const QString path = raw.mid(sep + 1);
-    const qint64 age = QDateTime::currentSecsSinceEpoch() - ts;
-    if (ts <= 0 || age < 0 || age >= kGoodPathTtlSec || path.isEmpty() || path.size() > 20) {
-        return QString();
-    }
-    return path;
+    const GoodPath r = parseGoodPath(m_settings->value(goodPathKey(serverId)).toString());
+    return r.valid() ? r.path : QString();
 }
 
-void NvoApiController::rememberPath(int serverId, const QString &path)
+// Новое наблюдение: первый путь сервера в этой попытке не заработал, а путь path заработал. Возвращает true, если
+// память этого пути подтверждена (наблюдение повторное), — только тогда вызывающий вправе ставить долгую метку.
+bool NvoApiController::rememberPath(int serverId, const QString &path)
 {
-    if (serverId < 0 || path.isEmpty() || rememberedPath(serverId) == path) {
-        return;
+    if (serverId < 0 || path.isEmpty() || path.size() > 20 || path.contains(QLatin1Char('|'))) {
+        return false;
     }
+    const GoodPath prev = parseGoodPath(m_settings->value(goodPathKey(serverId)).toString());
+    const bool same = (prev.ageSec >= 0 && prev.path == path);
+    if (same && prev.valid()) {
+        return !prev.provisional;   // запись ещё действует: время не обновляем, статус прежний
+    }
+    // Запись того же пути, срок которой вышел, но само наблюдение ещё свежее, — это подтверждение.
+    const bool confirmed = same && prev.ageSec < kGoodPathConfirmSec;
     m_settings->setValue(goodPathKey(serverId),
-                         QStringLiteral("%1|%2").arg(QDateTime::currentSecsSinceEpoch()).arg(path));
+                         QString::number(QDateTime::currentSecsSinceEpoch()) + QLatin1Char('|') + path
+                                 + (confirmed ? QString() : QStringLiteral("|p")));
+    return confirmed;
 }
 
 void NvoApiController::forgetPath(int serverId)
@@ -557,8 +593,13 @@ void NvoApiController::connectViaNextPath()
     if (!m_pathTried.contains(m_currentPath)) {
         m_pathTried.append(m_currentPath);
     }
-    if (rememberedPath(m_lastConnectServerId) == m_currentPath) {
-        forgetPath(m_lastConnectServerId);   // запомненный путь больше не работает
+    // Запомненный путь не заработал при первичном подключении — память стираем (запись любой давности: она говорила,
+    // что путь здесь работает). Обрыв посреди сессии память не трогает (21.12.2026): путь мог замолчать из-за
+    // пропавшей сети устройства, а потеря записи отменила бы и её подтверждение. Если путь и правда перекрыли,
+    // следующее подключение начнётся с него, не пройдёт пробу — и память сотрётся тогда.
+    if (m_chainPhase == QStringLiteral("connect")
+            && parseGoodPath(m_settings->value(goodPathKey(m_lastConnectServerId)).toString()).path == m_currentPath) {
+        forgetPath(m_lastConnectServerId);
     }
     ++m_pathSwitches;
     m_currentPath = next.first;
@@ -1038,24 +1079,31 @@ bool NvoApiController::finishSwitch(bool ok)
     queueConnectionEvent(QStringLiteral("switch"), fields);
     if (ok) {
         // Запасной путь заработал: цепочка закрыта. Остальным путям — новая попытка, если и он когда-нибудь умрёт.
-        // Прямой путь в этой цепочке пробовали, а заработал путь через CDN — запоминаем за сервером, что прямой
-        // здесь не работает (как служба Android): следующее подключение пойдёт сразу по VLESS, без ожидания AmneziaWG.
         if (m_lastConnectServerId >= 0) {
-            if (m_currentPath.startsWith(QStringLiteral("vless-cdn"))
-                    && m_pathTried.contains(QStringLiteral("vless-direct"))) {
-                m_settings->setValue(preferCdnKey(m_lastConnectServerId), QDateTime::currentSecsSinceEpoch());
-            }
             // Сработал не первый путь сервера — в следующий раз начнём с него; сработал первый — память не нужна.
             // Запоминаем только по итогам первичного подключения: путь, умерший посреди сессии, мог умереть из-за
-            // пропавшей сети устройства, и на сутки менять из-за этого порядок путей нельзя.
+            // пропавшей сети устройства, и менять из-за этого порядок путей нельзя. И только если первый путь сервера
+            // в этой цепочке действительно пробовали: удача на пути, с которого начали по памяти, о первом пути
+            // сервера ничего нового не говорит.
             bool known = false;
             for (const auto &c : m_pathCandidates) {
                 known = known || (c.first == m_currentPath);
             }
+            bool confirmed = false;
             if (m_currentPath == m_serverFirstPath || !known) {
                 forgetPath(m_lastConnectServerId);
-            } else if (m_switchPhase == QStringLiteral("connect")) {
-                rememberPath(m_lastConnectServerId, m_currentPath);
+            } else if (m_switchPhase == QStringLiteral("connect") && m_pathTried.contains(m_serverFirstPath)) {
+                confirmed = rememberPath(m_lastConnectServerId, m_currentPath);
+            }
+            // Прямой путь в этой цепочке пробовали, а заработал путь через CDN — запоминаем за сервером, что прямой
+            // здесь не работает (как служба Android): следующие подключения пойдут сразу по VLESS, без ожидания
+            // AmneziaWG. Метка держится 14 дней и снимается только удачным AmneziaWG, а его при ней и включённой
+            // маскировке не пробуют, поэтому 21.12.2026 ставим её лишь по подтверждённому наблюдению (см. kGoodPathProvisionalTtlSec) —
+            // значит, только при первичном подключении: раньше её ставил и обрыв посреди сессии, и одна неудачная
+            // ускоренная проба на медленной сети.
+            if (confirmed && m_currentPath.startsWith(QStringLiteral("vless-cdn"))
+                    && m_pathTried.contains(QStringLiteral("vless-direct"))) {
+                m_settings->setValue(preferCdnKey(m_lastConnectServerId), QDateTime::currentSecsSinceEpoch());
             }
         }
         resetPathChain();
