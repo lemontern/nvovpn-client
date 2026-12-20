@@ -6,9 +6,12 @@
 #include "core/utils/ipcClient.h"
 #include "core/utils/networkUtilities.h"
 #include "core/utils/serialization/serialization.h"
+#include "core/protocols/xrayAddressPin.h"
 #include "ipc.h"
 
 #include <QCryptographicHash>
+#include <QHostAddress>
+#include <QHostInfo>
 #include <QJsonDocument>
 #include <QTimer>
 #include <QJsonObject>
@@ -80,6 +83,32 @@ ErrorCode XrayProtocol::start()
     m_socksUser = creds.username;
     m_socksPassword = creds.password;
     m_socksPort = creds.port;
+
+    // Адрес подключения в конфиге — имя: подставляем адрес, который приложение разрешило до подъёма туннеля.
+    // Иначе ядро разрешало бы имя само уже под туннелем — при DNS вне локальной сети это не удаётся никогда
+    // (подробно — xrayAddressPin.h). Имя для TLS и Host остаются именем.
+    {
+        const QString hostName = m_rawConfig.value(amnezia::configKey::hostName).toString();
+        if (!hostName.isEmpty() && !amnezia::xraypin::isIpLiteral(hostName)) {
+            QString address = m_remoteAddress;
+            if (QHostAddress(address).protocol() != QAbstractSocket::IPv4Protocol) {
+                address.clear();
+                const QList<QHostAddress> addresses = QHostInfo::fromName(hostName).addresses();
+                for (const QHostAddress &candidate : addresses) {
+                    if (candidate.protocol() == QAbstractSocket::IPv4Protocol) {
+                        address = candidate.toString();
+                        break;
+                    }
+                }
+            }
+            const int pinned = amnezia::xraypin::pinOutboundAddress(m_xrayConfig, hostName, address);
+            if (pinned > 0) {
+                qInfo() << "XrayProtocol: the server name in the outbound is replaced by its resolved address";
+            } else {
+                qWarning() << "XrayProtocol: the server name is not resolved before the tunnel, xray will resolve it itself";
+            }
+        }
+    }
 
     QString xrayConfigStr = QJsonDocument(m_xrayConfig).toJson(QJsonDocument::Compact);
     if (xrayConfigStr.isEmpty()) {
