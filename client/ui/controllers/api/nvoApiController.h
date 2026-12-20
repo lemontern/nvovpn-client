@@ -6,6 +6,7 @@
 #include <QStringList>
 #include <QList>
 #include <QSet>
+#include <QVector>
 #include <QVariantMap>
 #include <QNetworkRequest>
 
@@ -156,6 +157,10 @@ private:
     QString apiBase() const;                    // текущая база API (api.netguarder.net primary или резерв nvovpn.com)
     QString siteBase() const;                   // корень сайта/OAuth на домене активной базы (для РФ-входа)
     bool isConnectivityError(QNetworkReply *reply) const;  // сетевая недоступность (не HTTP-ошибка) → повод для фолбека базы
+    void probeApiBases();                        // GET /ping по всем базам разом — кто жив (выбор базы без ожидания таймаутов)
+    void settleApiBase(bool roundFinished);      // итог опроса: первая по списку из пригодных баз становится рабочей
+    bool apiBaseUsable(int idx) const;           // недавно ответила на /ping и не отказывала настоящему запросу
+    int firstUsableApiBase(int except) const;    // первая по списку пригодная база, кроме указанной; -1 — нет
     bool maybeSwitchBase(QNetworkReply *reply, int startBase);  // при недоступности основного → переключить на резерв (true = переключились, повторять)
     QNetworkRequest makeRequest(const QString &path, bool auth) const;
     void tryNextFailover();                     // следующий сервер в режиме Авто
@@ -200,8 +205,11 @@ private:
     SecureQSettings *m_settings;
     NvoServersModel *m_serversModel;
 
-    int m_apiBaseIdx = 0;                        // индекс текущей базы API (0=api.netguarder.net, 1=ru.netguarder.net, 2=nvovpn.com); запоминается в Conf/nvoApiBase
+    int m_apiBaseIdx = 0;                        // номер текущей базы API в списке API_BASES (0 — основная api.netguarder.net); запоминается адресом
     int m_baseSwitchesInRow = 0;                 // сколько баз подряд оказались мёртвыми без единого живого ответа (стоп после круга)
+    QVector<qint64> m_baseAliveMs;               // когда база последний раз ответила на /ping (мс от эпохи; 0 — не отвечала)
+    QVector<qint64> m_baseFailedMs;              // когда база последний раз не ответила на настоящий запрос (0 — не было)
+    int m_baseProbesPending = 0;                 // сколько ответов /ping ещё ждём (идёт опрос баз)
     qint64 m_lastBaseSwitchSec = 0;              // когда переключались в последний раз (через минуту счётчик обнуляется)
     QString m_token;
     QString m_userName;

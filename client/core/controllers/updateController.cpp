@@ -33,12 +33,16 @@ namespace
     // public/downloads/appcast.json, генерирует /root/nvovpn_appcast.sh). Шлюз Amnezia (updater_endpoint)
     // у нас не работал никогда — секрета PROD_AGW_PUBLIC_KEY нет, поэтому десктоп не узнавал об обновлениях.
     // Основная база — незаблокированный в РФ домен, nvovpn.com — резерв.
+    // 20.12.2026: те же пять баз и в том же порядке, что в NvoApiController (добавлены api.ntvshara.com и
+    // nvohub.com) — чтобы обновление доходило и при потере или блокировке одного домена.
     constexpr const char *kAppcastUrls[] = {
         "https://api.netguarder.net/api/v1/app/version",
-        "https://ru.netguarder.net/api/v1/app/version",   // 01.10.2026: прямой российский вход — третья база, как в NvoApiController
+        "https://api.ntvshara.com/api/v1/app/version",
+        "https://nvohub.com/api/v1/app/version",
+        "https://ru.netguarder.net/api/v1/app/version",   // 01.10.2026: прямой российский вход, как в NvoApiController
         "https://nvovpn.com/api/v1/app/version",
     };
-    constexpr int kAppcastUrlCount = 3;
+    constexpr int kAppcastUrlCount = sizeof(kAppcastUrls) / sizeof(kAppcastUrls[0]);
 }
 
 UpdateController::UpdateController(SecureAppSettingsRepository* appSettingsRepository, QObject *parent)

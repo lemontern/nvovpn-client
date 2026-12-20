@@ -53,13 +53,66 @@ namespace
     // между основной и nvovpn.com (в РФ режется по SNI). Рабочая база запоминается (Conf/nvoApiBase), чтобы после
     // перезапуска не ждать 12 с таймаута на заблокированном домене; перебор циклический, с ограничением
     // «не больше круга без единого живого ответа» (см. maybeSwitchBase).
+    // 20.12.2026: пять баз вместо трёх — добавлены api.ntvshara.com и nvohub.com: другие домены с другими
+    // сроками продления, из России открываются там, где nvovpn.com и ru.netguarder.net режут. Страховка от
+    // потери или блокировки одного домена. Порядок — как нужнее России: за основной сразу две новые.
     constexpr const char *API_BASES[] = {
+        "https://api.netguarder.net/api/v1",
+        "https://api.ntvshara.com/api/v1",
+        "https://nvohub.com/api/v1",
+        "https://ru.netguarder.net/api/v1",
+        "https://nvovpn.com/api/v1",
+    };
+    constexpr int API_BASE_COUNT = sizeof(API_BASES) / sizeof(API_BASES[0]);
+    // Рабочая база запоминается адресом (Conf/nvoApiBaseUrl), а не номером: номер ломается при любой
+    // перестановке списка. Прежний ключ Conf/nvoApiBase — номер в старом списке из трёх баз (до 1.0.6.6
+    // включительно); читаем его один раз при переходе и больше не пишем.
+    constexpr char API_BASE_KEY[] = "Conf/nvoApiBase";
+    constexpr char API_BASE_URL_KEY[] = "Conf/nvoApiBaseUrl";
+    constexpr const char *LEGACY_API_BASES[] = {
         "https://api.netguarder.net/api/v1",
         "https://ru.netguarder.net/api/v1",
         "https://nvovpn.com/api/v1",
     };
-    constexpr int API_BASE_COUNT = 3;
-    constexpr char API_BASE_KEY[] = "Conf/nvoApiBase";
+    constexpr int LEGACY_API_BASE_COUNT = sizeof(LEGACY_API_BASES) / sizeof(LEGACY_API_BASES[0]);
+
+    // Выбор базы: все базы опрашиваются разом (GET /ping?pick=1) — при запуске, при сетевом сбое, после
+    // подъёма туннеля и раз в kBaseProbePeriodMs. Рабочая база — ПЕРВАЯ ПО СПИСКУ из ответивших, а не самая
+    // быстрая: порядок списка — это порядок предпочтения, и на основную приложение возвращается, как только
+    // она снова отвечает (последние базы списка — запасные входы, сидеть на них без нужды не надо).
+    // Без опроса мёртвые базы перебирались по очереди, по 12 с ожидания на каждую.
+    constexpr int kBaseProbeTimeoutMs = 5000;        // предел ожидания ответа /ping
+    constexpr int kBaseProbeSettleMs = 2500;         // столько ждём ответ текущей базы, прежде чем уйти на уже ответившую
+    constexpr int kBaseProbePeriodMs = 15 * 60000;   // плановый опрос
+    constexpr qint64 kBaseAliveTtlMs = 120000;       // сколько верим ответу /ping
+    constexpr qint64 kBaseFailPenaltyMs = 600000;    // база, не ответившая на настоящий запрос, столько не выбирается
+
+    int indexOfApiBase(const QString &url)
+    {
+        for (int i = 0; i < API_BASE_COUNT; ++i) {
+            if (url == QLatin1String(API_BASES[i])) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // Запомненная база: сначала новый ключ (адрес), иначе прежний (номер в старом списке), иначе основная.
+    int savedApiBaseIndex(SecureQSettings *settings)
+    {
+        int idx = indexOfApiBase(settings->value(QString::fromLatin1(API_BASE_URL_KEY)).toString());
+        if (idx >= 0) {
+            return idx;
+        }
+        const QVariant legacy = settings->value(QString::fromLatin1(API_BASE_KEY));
+        if (legacy.isValid()) {
+            const int old = legacy.toInt();
+            if (old >= 0 && old < LEGACY_API_BASE_COUNT) {
+                idx = indexOfApiBase(QString::fromLatin1(LEGACY_API_BASES[old]));
+            }
+        }
+        return idx >= 0 ? idx : 0;
+    }
     // Site/OAuth URL (Google/Apple/веб-кабинет) строим динамически от активной базы (siteBase()) —
     // чтобы в РФ всё шло через тот же незаблокированный домен, а не хардкод nvovpn.com.
     // Apple: redirect_uri host-relative на бэкенде + домен api.netguarder.net заведён в Apple Developer
@@ -163,7 +216,7 @@ NvoApiController::NvoApiController(SecureQSettings *settings, NvoServersModel *s
             m_settings->setValue(QString::fromLatin1(DEVICE_TAG_KEY), g_deviceTag);
         }
         m_token = QString::fromUtf8(m_settings->value(QString::fromLatin1(TOKEN_KEY)).toByteArray());
-        m_apiBaseIdx = qBound(0, m_settings->value(QString::fromLatin1(API_BASE_KEY), 0).toInt(), API_BASE_COUNT - 1);
+        m_apiBaseIdx = savedApiBaseIndex(m_settings);
         m_onboardingDone = m_settings->value(QString::fromLatin1(ONBOARDING_KEY), false).toBool();
         m_favoriteCountries = m_settings->value(QString::fromLatin1(FAVORITES_KEY)).toStringList();
         m_stealthMode = m_settings->value(QString::fromLatin1(STEALTH_MODE_KEY), 1).toInt();
@@ -171,6 +224,14 @@ NvoApiController::NvoApiController(SecureQSettings *settings, NvoServersModel *s
             m_hasSubscription = m_settings->value(QString::fromLatin1(HAS_SUB_KEY), false).toBool();
         }
     }
+
+    m_baseAliveMs.fill(0, API_BASE_COUNT);
+    m_baseFailedMs.fill(0, API_BASE_COUNT);
+    QTimer::singleShot(0, this, &NvoApiController::probeApiBases);
+    auto *baseProbeTimer = new QTimer(this);
+    baseProbeTimer->setInterval(kBaseProbePeriodMs);
+    connect(baseProbeTimer, &QTimer::timeout, this, &NvoApiController::probeApiBases);
+    baseProbeTimer->start();
 
     // Окно тишины после запуска: первые секунды авто-коннект и restoreConnection на Android часто
     // падают по гонке инициализации (а на Android любая ошибка — generic ErrorCode 1000), тогда как
@@ -181,6 +242,9 @@ NvoApiController::NvoApiController(SecureQSettings *settings, NvoServersModel *s
     // Любой ответ сервера (даже 4xx) = база жива → счётчик переключений обнуляем, иначе после круга
     // по мёртвым базам перебор остался бы заблокированным до перезапуска.
     connect(m_nam, &QNetworkAccessManager::finished, this, [this](QNetworkReply *r) {
+        if (r->request().attribute(QNetworkRequest::User).toBool()) {
+            return;   // служебный опрос баз (probeApiBases): счётчик перебора по нему не сбрасываем
+        }
         if (!isConnectivityError(r)) {
             m_baseSwitchesInRow = 0;
         }
@@ -415,6 +479,10 @@ void NvoApiController::clearAwgFailure(int serverId)
 
 void NvoApiController::notifyConnected()
 {
+    // Туннель поднят — запросы к API теперь идут через него, доступность баз другая: опрашиваем заново
+    // (через туннель основная база обычно доступна, и приложение на неё вернётся). Пауза — дать маршрутам встать.
+    QTimer::singleShot(3000, this, &NvoApiController::probeApiBases);
+
     // awg реально встал на этом сервере — снимаем метку провала, чтобы снова пробовать awg-first.
     if (m_lastProtocol == QStringLiteral("amneziawg")) {
         clearAwgFailure(m_lastConnectServerId);
@@ -492,8 +560,10 @@ void NvoApiController::publishServiceExtras(const QJsonObject &root, int serverI
         }
     }
 
+    // Службе Android — три адреса, как раньше (текущая база и две следующие): она опрашивает их по очереди
+    // с пределом 5 с на каждый, и с пятью мёртвый туннель определялся бы за 25 с вместо 15.
     QJsonArray pingUrls;
-    for (int i = 0; i < API_BASE_COUNT; ++i) {
+    for (int i = 0; i < qMin(API_BASE_COUNT, 3); ++i) {
         pingUrls.append(QString::fromLatin1(API_BASES[(m_apiBaseIdx + i) % API_BASE_COUNT]) + QStringLiteral("/ping"));
     }
     const QJsonObject liveness {
@@ -635,7 +705,7 @@ QString NvoApiController::siteBase() const
 {
     const QString b = apiBase();
     const int i = b.lastIndexOf(QStringLiteral("/api/v1"));
-    return i > 0 ? b.left(i) : QStringLiteral("https://api.netguarder.net");
+    return i > 0 ? b.left(i) : b;   // все базы оканчиваются на /api/v1; запасной вариант — сама база, без жёсткого домена
 }
 
 // Сетевая ошибка (домен недоступен), а НЕ HTTP-ответ. 401/422/500 значат, что сервер доступен —
@@ -673,20 +743,93 @@ bool NvoApiController::maybeSwitchBase(QNetworkReply *reply, int startBase)
     if (now - m_lastBaseSwitchSec > 60) {
         m_baseSwitchesInRow = 0;   // старое «все мертвы» не держим дольше минуты — сеть могла вернуться
     }
+    if (startBase >= 0 && startBase < m_baseFailedMs.size()) {
+        m_baseFailedMs[startBase] = QDateTime::currentMSecsSinceEpoch();   // не ответила на настоящий запрос
+    }
     if (m_apiBaseIdx == startBase) {
         if (m_baseSwitchesInRow >= API_BASE_COUNT - 1) {
             logger.info() << "all API bases unreachable, not switching further";
             return false;   // полный круг без живого ответа — отдаём ошибку человеку, не крутимся вечно
         }
-        m_apiBaseIdx = (m_apiBaseIdx + 1) % API_BASE_COUNT;   // циклически: резерв тоже может умереть
+        // Сначала на первую по списку из пригодных (недавно ответила на /ping и не отказывала настоящему
+        // запросу); таких нет — на следующую по списку (циклически: резерв тоже может умереть).
+        const int usable = firstUsableApiBase(m_apiBaseIdx);
+        m_apiBaseIdx = usable >= 0 ? usable : (m_apiBaseIdx + 1) % API_BASE_COUNT;
         ++m_baseSwitchesInRow;
         m_lastBaseSwitchSec = now;
         if (m_settings) {
-            m_settings->setValue(QString::fromLatin1(API_BASE_KEY), m_apiBaseIdx);
+            m_settings->setValue(QString::fromLatin1(API_BASE_URL_KEY), apiBase());
         }
         logger.info() << "API base unreachable, switching to:" << apiBase();
+        probeApiBases();   // обновить сведения о живых базах; запрос человека это не задерживает
     }
     return m_apiBaseIdx != startBase;   // повторить, если база реально сменилась
+}
+
+// База пригодна: недавно ответила на /ping и за последние kBaseFailPenaltyMs не отказывала настоящему запросу
+// (бывает, что /ping проходит, а остальное нет — такую базу опрос не должен возвращать сразу же).
+bool NvoApiController::apiBaseUsable(int idx) const
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 alive = m_baseAliveMs.value(idx, 0);
+    const qint64 failed = m_baseFailedMs.value(idx, 0);
+    return alive > 0 && now - alive < kBaseAliveTtlMs && (failed == 0 || now - failed > kBaseFailPenaltyMs);
+}
+
+// Первая ПО СПИСКУ пригодная база, кроме указанной (-1 — не исключать никого); -1 — таких нет.
+int NvoApiController::firstUsableApiBase(int except) const
+{
+    for (int idx = 0; idx < API_BASE_COUNT; ++idx) {
+        if (idx != except && apiBaseUsable(idx)) {
+            return idx;
+        }
+    }
+    return -1;
+}
+
+void NvoApiController::probeApiBases()
+{
+    if (m_baseProbesPending > 0) {
+        return;   // опрос уже идёт
+    }
+    m_baseProbesPending = API_BASE_COUNT;
+    for (int i = 0; i < API_BASE_COUNT; ++i) {
+        QNetworkRequest req(QUrl(QString::fromLatin1(API_BASES[i]) + QStringLiteral("/ping?pick=1")));
+        req.setTransferTimeout(std::chrono::milliseconds(kBaseProbeTimeoutMs));
+        req.setRawHeader(QByteArrayLiteral("User-Agent"), clientUserAgent());
+        req.setAttribute(QNetworkRequest::User, true);   // метка служебного опроса, см. обработчик m_nam->finished
+        QNetworkReply *reply = m_nam->get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, i]() {
+            reply->deleteLater();
+            const int status = httpStatus(reply);
+            if (reply->error() == QNetworkReply::NoError && status >= 200 && status < 300) {
+                m_baseAliveMs[i] = QDateTime::currentMSecsSinceEpoch();
+            }
+            if (--m_baseProbesPending == 0) {
+                settleApiBase(true);
+            }
+        });
+    }
+    QTimer::singleShot(kBaseProbeSettleMs, this, [this]() { settleApiBase(false); });
+}
+
+// Итог опроса. Пока опрос идёт (roundFinished = false), уходим только с базы, которая сама не ответила, —
+// чтобы запрос человека не упёрся в 12-секундный таймаут. Когда ответили все (или вышло время), берём первую
+// по списку из пригодных: так приложение возвращается на основную базу, когда она снова отвечает.
+void NvoApiController::settleApiBase(bool roundFinished)
+{
+    if (!roundFinished && apiBaseUsable(m_apiBaseIdx)) {
+        return;
+    }
+    const int best = firstUsableApiBase(-1);
+    if (best < 0 || best == m_apiBaseIdx) {
+        return;   // не ответил никто (сети нет или закрыто всё) либо менять нечего
+    }
+    m_apiBaseIdx = best;
+    if (m_settings) {
+        m_settings->setValue(QString::fromLatin1(API_BASE_URL_KEY), apiBase());
+    }
+    logger.info() << "API base chosen by the ping round:" << apiBase();
 }
 
 void NvoApiController::setBusy(bool busy)
