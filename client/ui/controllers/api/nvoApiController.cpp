@@ -78,7 +78,7 @@ namespace
     constexpr int LEGACY_API_BASE_COUNT = sizeof(LEGACY_API_BASES) / sizeof(LEGACY_API_BASES[0]);
 
     // Выбор базы: все базы опрашиваются разом (GET /ping?pick=1) — при запуске, при сетевом сбое, после
-    // подъёма туннеля и раз в kBaseProbePeriodMs. Рабочая база — ПЕРВАЯ ПО СПИСКУ из ответивших, а не самая
+    // снятия туннеля и раз в kBaseProbePeriodMs; под туннелем опроса нет (см. noteTunnelState). Рабочая база — ПЕРВАЯ ПО СПИСКУ из ответивших, а не самая
     // быстрая: порядок списка — это порядок предпочтения, и на основную приложение возвращается, как только
     // она снова отвечает (последние базы списка — запасные входы, сидеть на них без нужды не надо).
     // Без опроса мёртвые базы перебирались по очереди, по 12 с ожидания на каждую.
@@ -87,6 +87,8 @@ namespace
     constexpr int kBaseProbePeriodMs = 15 * 60000;   // плановый опрос
     constexpr qint64 kBaseAliveTtlMs = 120000;       // сколько верим ответу /ping
     constexpr qint64 kBaseFailPenaltyMs = 600000;    // база, не ответившая на настоящий запрос, столько не выбирается
+    constexpr int kBaseProbeAfterTunnelMs = 1500;    // опрос баз после снятия туннеля (см. noteTunnelState)
+    constexpr int kBaseProbeAfterTunnelRetryMs = 8000;   // и повтор — если туннель снимался дольше
 
     int indexOfApiBase(const QString &url)
     {
@@ -694,10 +696,6 @@ void NvoApiController::clearAwgFailure(int serverId)
 
 void NvoApiController::notifyConnected()
 {
-    // Туннель поднят — запросы к API теперь идут через него, доступность баз другая: опрашиваем заново
-    // (через туннель основная база обычно доступна, и приложение на неё вернётся). Пауза — дать маршрутам встать.
-    QTimer::singleShot(3000, this, &NvoApiController::probeApiBases);
-
     // awg реально встал на этом сервере — снимаем метку провала, чтобы снова пробовать awg-first.
     if (m_lastProtocol == QStringLiteral("amneziawg")) {
         clearAwgFailure(m_lastConnectServerId);
@@ -1491,8 +1489,29 @@ int NvoApiController::firstUsableApiBase(int except) const
     return -1;
 }
 
+// 21.12.2026: базу API выбираем только по прямой сети. Под туннелем отвечают все пять баз, и опрос «первая по
+// списку из ответивших» возвращал приложение на основную и записывал её в настройки; после отключения первый же
+// запрос (а после перезапуска — запросы при старте) шёл на базу, которая напрямую в этой сети закрыта, и ждал
+// 12 секунд. Теперь под туннелем база не опрашивается и по опросу не меняется (переход по настоящему отказу
+// запроса остаётся), а после снятия туннеля опрос делается заново.
+void NvoApiController::noteTunnelState(bool up)
+{
+    if (m_tunnelUp == up) {
+        return;
+    }
+    m_tunnelUp = up;
+    if (!up) {
+        // Маршруты после снятия туннеля возвращаются около секунды; второй опрос — на случай долгого снятия.
+        QTimer::singleShot(kBaseProbeAfterTunnelMs, this, &NvoApiController::probeApiBases);
+        QTimer::singleShot(kBaseProbeAfterTunnelRetryMs, this, &NvoApiController::probeApiBases);
+    }
+}
+
 void NvoApiController::probeApiBases()
 {
+    if (m_tunnelUp) {
+        return;   // под туннелем отвечают все базы: о прямой сети такой опрос ничего не говорит (см. noteTunnelState)
+    }
     if (m_baseProbesPending > 0) {
         return;   // опрос уже идёт
     }
@@ -1506,7 +1525,8 @@ void NvoApiController::probeApiBases()
         connect(reply, &QNetworkReply::finished, this, [this, reply, i]() {
             reply->deleteLater();
             const int status = httpStatus(reply);
-            if (reply->error() == QNetworkReply::NoError && status >= 200 && status < 300) {
+            // Ответ, пришедший уже после подъёма туннеля, мог пройти сквозь него — такую отметку не ставим.
+            if (!m_tunnelUp && reply->error() == QNetworkReply::NoError && status >= 200 && status < 300) {
                 m_baseAliveMs[i] = QDateTime::currentMSecsSinceEpoch();
             }
             if (--m_baseProbesPending == 0) {
@@ -1522,6 +1542,9 @@ void NvoApiController::probeApiBases()
 // по списку из пригодных: так приложение возвращается на основную базу, когда она снова отвечает.
 void NvoApiController::settleApiBase(bool roundFinished)
 {
+    if (m_tunnelUp) {
+        return;   // опрос начался до подъёма туннеля, а закончился под ним — его итог к прямой сети не относится
+    }
     if (!roundFinished && apiBaseUsable(m_apiBaseIdx)) {
         return;
     }

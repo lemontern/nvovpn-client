@@ -103,6 +103,7 @@ public slots:
     bool takeAutoConnectFlag();                 // была ли текущая попытка авто-коннектом (возвращает и СБРАСЫВАЕТ флаг)
     void clearAutoConnectFlag();                // сбросить флаг (напр. при успешном подключении)
     void notifyConnected();                     // успешный коннект: снять метку провала awg (адаптивный выбор)
+    void noteTunnelState(bool up);              // 21.12.2026: поднят ли туннель — под ним базы API не опрашиваются
     void noteProtoSwitching();                  // §5.7: служба начала перерейс — оркестратор молчит
     void noteProtoSwitched(const QString &path, int serverId); // §5.7: перерейс удался (vless-direct|vless-cdn)
     bool serviceSwitching() const;              // §5.7: идёт перерейс в службе
@@ -248,6 +249,7 @@ private:
     int m_baseSwitchesInRow = 0;                 // сколько баз подряд оказались мёртвыми без единого живого ответа (стоп после круга)
     QVector<qint64> m_baseAliveMs;               // когда база последний раз ответила на /ping (мс от эпохи; 0 — не отвечала)
     QVector<qint64> m_baseFailedMs;              // когда база последний раз не ответила на настоящий запрос (0 — не было)
+    bool m_tunnelUp = false;                     // туннель поднят: опрос баз шёл бы сквозь него (см. noteTunnelState)
     int m_baseProbesPending = 0;                 // сколько ответов /ping ещё ждём (идёт опрос баз)
     qint64 m_lastBaseSwitchSec = 0;              // когда переключались в последний раз (через минуту счётчик обнуляется)
     QString m_token;

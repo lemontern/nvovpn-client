@@ -327,6 +327,9 @@ void CoreController::initControllers()
     // фолбечим на VLESS сразу. Watchdog активен только на awg-попытке в stealthMode=1, поэтому
     // isActive() гарантирует, что это именно неудавшийся awg-коннект (не ручной дисконнект/дроп сессии).
     connect(m_connectionUiController, &ConnectionUiController::connectionStateChanged, this, [this]() {
+        // 21.12.2026: базу API приложение выбирает только по прямой сети — контроллеру нужно знать, поднят ли
+        // туннель. Сообщаем при любой смене состояния, до всех ранних выходов ниже.
+        m_nvoApiController->noteTunnelState(m_connectionUiController->isConnected());
         // Мы сами рвём туннель перед фолбеком — приходящие от разрыва состояния игнорируем,
         // запрос за VLESS уйдёт по таймеру из startStealthFallback(), когда вернётся маршрут.
         if (m_stealthFallbackPending) {
