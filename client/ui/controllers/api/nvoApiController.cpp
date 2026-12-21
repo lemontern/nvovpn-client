@@ -1586,6 +1586,9 @@ void NvoApiController::setToken(const QString &token)
         // и отложенные шаги восстановления отменяются: туннель у вышедшего человека подниматься не должен.
         m_inFailover = false;
         m_failoverQueue.clear();
+        // Запрос /connect, если он в пути, после смены поколения будет отброшен и «занято» сам не снимет:
+        // без этой строки экран входа оставался с неактивными кнопками до перезапуска приложения.
+        setBusy(false);
         bumpConnectGeneration();
     }
     m_tokenSaveTimer->stop();
