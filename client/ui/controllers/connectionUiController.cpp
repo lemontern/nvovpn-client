@@ -27,6 +27,12 @@ ConnectionUiController::ConnectionUiController(ConnectionController* connectionC
 
 void ConnectionUiController::openConnection()
 {
+    // 21.12.2026: новая попытка подключения — отметка прошлого «Отключить» к ней не относится. Когда попытка идёт
+    // через сервер, отметку снимает оркестратор; «Connect» из трея поднимает сохранённую конфигурацию мимо него,
+    // и отметка оставалась: первый настоящий обрыв AmneziaWG в такой сессии принимался за действие человека и
+    // не лечился уходом на запасной протокол.
+    m_userInitiatedClose = false;
+
     const QString serverId = m_serversController->getDefaultServerId();
     if (serverId.isEmpty()) {
         return;
