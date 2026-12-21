@@ -161,6 +161,12 @@ open class AmneziaVpnService : VpnService() {
     private var currentPath: String? = null
     private var connectStartedMs = 0L
     private var connectedAtMs = 0L
+    // 21.12.2026: фаза для событий, как в настольном приложении. connect — с начала попытки туннель ещё не показал,
+    // что несёт данные; session — данные уже шли (живой трафик по счётчикам, удачная проба либо удачный перерейс).
+    // По ней сервер отличает первичный уход с AmneziaWG на запасной путь от обрыва посреди сессии.
+    // Пишется и из цикла живости (поток ввода-вывода), поэтому @Volatile.
+    @Volatile
+    private var sessionProven = false
     private val telemetryQueue = ArrayDeque<JSONObject>()
     private val appVersion: String by lazy(NONE) {
         try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (e: Exception) { "" }
@@ -636,6 +642,7 @@ open class AmneziaVpnService : VpnService() {
                     // (ретрансмиты), поэтому смотрим на СООТНОШЕНИЕ rx/tx, а не на факт роста rx.
                     if (dRx >= LIVENESS_ALIVE_RX && dRx * 10 >= dTx) {
                         deadSeconds = 0
+                        sessionProven = true
                         lastProbeMs = SystemClock.elapsedRealtime()   // видим живой трафик — сдвигаем плановый проб
                     } else if (dTx > LIVENESS_DEAD_TX) {
                         deadSeconds += (intervalMs / 1000).toInt()     // шлём, ответа нет
@@ -648,7 +655,7 @@ open class AmneziaVpnService : VpnService() {
                 if (!suspect && !dueProbe) continue
                 // Подтверждение активным пробом ЧЕРЕЗ туннель (сокет службы не protect()-ится → идёт в tun).
                 lastProbeMs = SystemClock.elapsedRealtime()
-                if (probeTunnel(live.pingUrls)) { deadSeconds = 0; continue }
+                if (probeTunnel(live.pingUrls)) { deadSeconds = 0; sessionProven = true; continue }
                 if (!isConnected || switching) continue
                 Log.w(TAG, "liveness: tunnel dead (path=$currentPath, ${if (suspect) "rx_stall" else "probe_fail"})")
                 withContext(Dispatchers.Main.immediate) { onTunnelDead(if (suspect) "rx_stall" else "probe_fail") }
@@ -689,8 +696,11 @@ open class AmneziaVpnService : VpnService() {
         val live = nvoLiveness ?: return
         // 01.10.2026 (аудит A-21): без подключения (connectedAtMs == 0) получался аптайм устройства → сервер отвечал 422.
         val aliveS = if (connectedAtMs > 0) ((SystemClock.elapsedRealtime() - connectedAtMs) / 1000).coerceIn(0L, 604_800L).toInt() else 0
+        // Фаза — на момент обрыва; она же идёт во все события перерейса, который за ним последует.
+        val phase = if (sessionProven) "session" else "connect"
         queueTelemetry(event("tunnel_dead") {
             put("proto", currentPath); put("server_id", live.serverId); put("alive_s", aliveS); put("reason", reason)
+            put("phase", phase)
         })
         val next = nvoCandidates.filter { it.path != currentPath }
         if (next.isEmpty() || switchCycles >= SWITCH_MAX_CYCLES) {
@@ -698,7 +708,7 @@ open class AmneziaVpnService : VpnService() {
             onError("Соединение потеряно, резервных каналов нет")
             return
         }
-        switchJob = mainScope.launch { switchTo(next) }
+        switchJob = mainScope.launch { switchTo(next, phase) }
     }
 
     @MainThread
@@ -713,7 +723,7 @@ open class AmneziaVpnService : VpnService() {
     // Последовательный перерейс по кандидатам: рвём мёртвый туннель → поднимаем следующий → подтверждаем пробом.
     // Всё внутри ОДНОЙ службы/процесса (xray грузится в awg-процесс) — VpnService не пересоздаётся.
     @MainThread
-    private suspend fun switchTo(cands: List<NvoCandidate>) {
+    private suspend fun switchTo(cands: List<NvoCandidate>, phase: String) {
         if (switching) return
         switching = true
         switchCycles++
@@ -759,8 +769,10 @@ open class AmneziaVpnService : VpnService() {
                 val ms = (SystemClock.elapsedRealtime() - started).coerceIn(0L, 3_600_000L).toInt()
                 queueTelemetry(event("switch") {
                     put("proto", currentPath); put("to", c.path); put("server_id", live?.serverId ?: -1); put("ms", ms); put("ok", ok)
+                    put("phase", phase)
                 })
                 if (ok) {
+                    sessionProven = true   // запасной путь прошёл пробу — данные идут
                     currentPath = c.path
                     live?.path = c.path
                     switching = false
@@ -779,6 +791,7 @@ open class AmneziaVpnService : VpnService() {
             }
             queueTelemetry(event("connect_fail") {
                 put("proto", currentPath); put("server_id", live?.serverId ?: -1); put("reason", "all_candidates_failed")
+                put("phase", phase)
             })
             disconnectForSwitch()
             onError("Соединение потеряно: ни один резервный канал не поднялся. Нажмите «Подключить».")
@@ -894,6 +907,7 @@ open class AmneziaVpnService : VpnService() {
 
         // §5.7: кандидаты failover + параметры живости из connect-JSON (если есть — это новый коннект от C++).
         parseNvoExtras(config)
+        if (!switching) sessionProven = false   // новая попытка, а не перерейс: туннель ещё ничего не показал
         connectStartedMs = SystemClock.elapsedRealtime()
 
         protocolState.value = CONNECTING
