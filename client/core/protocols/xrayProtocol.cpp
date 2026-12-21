@@ -13,6 +13,7 @@
 #include <QHostAddress>
 #include <QHostInfo>
 #include <QJsonDocument>
+#include <QPointer>
 #include <QTimer>
 #include <QJsonObject>
 #include <QNetworkInterface>
@@ -197,7 +198,9 @@ void XrayProtocol::stop()
 ErrorCode XrayProtocol::startTun2Socks()
 {
     m_tun2socksProcess = IpcClient::CreatePrivilegedProcess();
-    if (!m_tun2socksProcess->waitForSource()) {
+    // 22.12.2026: если служба не ответила, реплики процесса нет вовсе — раньше следующая строка в таком случае
+    // обращалась по пустому указателю.
+    if (!m_tun2socksProcess || !m_tun2socksProcess->waitForSource()) {
         return ErrorCode::AmneziaServiceConnectionFailed;
     }
 
@@ -206,13 +209,34 @@ ErrorCode XrayProtocol::startTun2Socks()
     m_tun2socksProcess->setProgram(PermittedProcess::Tun2Socks);
     m_tun2socksProcess->setArguments({ "-device", QString("tun://%1").arg(tunName), "-proxy", proxyUrl });
 
+    // 22.12.2026: обработчики ниже вызываются отложенно, через очередь событий, и сами ждут ответов службы, а каждое
+    // такое ожидание крутит вложенный цикл событий. Поэтому и к началу обработчика, и после любого ожидания в нём
+    // процесс, для которого обработчик подключён, может быть уже снят: stop() сбрасывает m_tun2socksProcess, а
+    // событие, которое уже стояло в очереди, всё равно доставляется (blockSignals останавливает только новые
+    // сигналы) — в ближайшем вложенном цикле, например пока слой подключения после stop() ждёт ответа службы.
+    // Раньше обработчик вывода в таком случае обращался к реплике по пустому указателю: приложение падало при
+    // отключении, если tun2socks что-то написал в последние мгновения перед остановкой. Теперь обработчик, чей
+    // процесс больше не текущий (снят либо заменён новым запуском), ничего не делает. Объекта протокола после
+    // ожидания тоже может уже не быть — это проверяется первым.
+    const QWeakPointer<IpcProcessInterfaceReplica> startedProcess = m_tun2socksProcess;
+
     connect(
             m_tun2socksProcess.data(), &IpcProcessInterfaceReplica::readyReadStandardError, this, 
-            [this]() {
-                auto readAllStandardError = m_tun2socksProcess->readAllStandardError();
+            [this, startedProcess]() {
+                const QSharedPointer<IpcProcessInterfaceReplica> process = startedProcess.toStrongRef();
+                if (!process || process != m_tun2socksProcess) {
+                    return;
+                }
+                const QPointer<XrayProtocol> self(this);
+                const auto stale = [&self, &process]() { return self.isNull() || process != self->m_tun2socksProcess; };
+
+                auto readAllStandardError = process->readAllStandardError();
                 if (!readAllStandardError.waitForFinished()) {
                     qWarning() << "Failed to read output from tun2socks";
                     return;
+                }
+                if (stale()) {
+                    return;   // пока ждали ответа службы, туннель сняли
                 }
 
                 const QString line = readAllStandardError.returnValue();
@@ -221,9 +245,13 @@ ErrorCode XrayProtocol::startTun2Socks()
                     qDebug() << "[tun2socks]:" << line;
 
                 if (line.contains("[STACK] tun://") && line.contains("<-> socks5://")) {
-                    disconnect(m_tun2socksProcess.data(), &IpcProcessInterfaceReplica::readyReadStandardOutput, this, nullptr);
+                    disconnect(process.data(), &IpcProcessInterfaceReplica::readyReadStandardOutput, this, nullptr);
 
-                    if (ErrorCode res = setupRouting(); res != ErrorCode::NoError) {
+                    const ErrorCode res = setupRouting();
+                    if (stale()) {
+                        return;   // пока настраивались маршруты, туннель сняли: ни «подключено», ни ошибки уже не нужно
+                    }
+                    if (res != ErrorCode::NoError) {
                         stop();
                         setLastError(res);
                     } else {
@@ -235,15 +263,24 @@ ErrorCode XrayProtocol::startTun2Socks()
 
     connect(
             m_tun2socksProcess.data(), &IpcProcessInterfaceReplica::finished, this,
-            [this](int exitCode, QProcess::ExitStatus exitStatus) {
+            [this, startedProcess](int exitCode, QProcess::ExitStatus exitStatus) {
+                // 22.12.2026: процесс уже снят stop() либо заменён новым запуском — это не сбой, сообщать не о чем.
+                // Раньше при снятом процессе обработчик шёл дальше: повторный stop() и ошибка после обычного отключения.
+                const QSharedPointer<IpcProcessInterfaceReplica> process = startedProcess.toStrongRef();
+                if (!process || process != m_tun2socksProcess) {
+                    return;
+                }
+                const QPointer<XrayProtocol> self(this);
+
                 // Check stdout for "resource busy" — the TUN device was not yet released
                 // by the previous tun2socks instance. Retry after a short delay.
                 bool resourceBusy = false;
-                if (m_tun2socksProcess) {
-                    auto readOut = m_tun2socksProcess->readAllStandardOutput();
-                    if (readOut.waitForFinished()) {
-                        resourceBusy = readOut.returnValue().contains("resource busy");
-                    }
+                auto readOut = process->readAllStandardOutput();
+                if (readOut.waitForFinished()) {
+                    resourceBusy = readOut.returnValue().contains("resource busy");
+                }
+                if (self.isNull() || process != self->m_tun2socksProcess) {
+                    return;   // пока ждали ответа службы, туннель сняли
                 }
 
                 if (resourceBusy && m_tun2socksRetryCount < maxTun2SocksRetries) {
@@ -252,7 +289,12 @@ ErrorCode XrayProtocol::startTun2Socks()
                                       .arg(m_tun2socksRetryCount)
                                       .arg(maxTun2SocksRetries)
                                       .arg(tun2socksRetryDelayMs);
-                    QTimer::singleShot(tun2socksRetryDelayMs, this, [this]() {
+                    QTimer::singleShot(tun2socksRetryDelayMs, this, [this, startedProcess]() {
+                        // За паузу туннель могли снять или поднять заново — тогда повторять нечего.
+                        const QSharedPointer<IpcProcessInterfaceReplica> finishedProcess = startedProcess.toStrongRef();
+                        if (!finishedProcess || finishedProcess != m_tun2socksProcess) {
+                            return;
+                        }
                         if (ErrorCode err = startTun2Socks(); err != ErrorCode::NoError) {
                             stop();
                             setLastError(err);
@@ -314,7 +356,10 @@ ErrorCode XrayProtocol::setupRouting()
                         QJsonObject config = m_rawConfig;
                         config.insert("vpnServer", m_remoteAddress);
 
-                        auto enableKillSwitch = IpcClient::Interface()->enableKillSwitch(config, vpnAdapterIndex);
+                        // 22.12.2026: iface — та же реплика службы, уже проверенная. Повторный запрос реплики
+                        // (IpcClient::Interface()) при задержке службы возвращает пустой указатель, и обращение по
+                        // нему было бы падением.
+                        auto enableKillSwitch = iface->enableKillSwitch(config, vpnAdapterIndex);
                         if (!enableKillSwitch.waitForFinished() || !enableKillSwitch.returnValue()) {
                             qCritical() << "Failed to enable killswitch";
                             return ErrorCode::InternalError;
