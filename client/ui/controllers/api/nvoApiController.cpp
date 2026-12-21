@@ -292,7 +292,10 @@ NvoApiController::NvoApiController(SecureQSettings *settings, NvoServersModel *s
         m_onboardingDone = m_settings->value(QString::fromLatin1(ONBOARDING_KEY), false).toBool();
         m_favoriteCountries = m_settings->value(QString::fromLatin1(FAVORITES_KEY)).toStringList();
         m_stealthMode = m_settings->value(QString::fromLatin1(STEALTH_MODE_KEY), 1).toInt();
-        m_selectedServerId = m_settings->value(QString::fromLatin1(SELECTED_SERVER_KEY), -1).toInt();
+        // Испорченная запись (не число) читалась бы как 0 — «выбран сервер 0»; такую считаем «Авто».
+        bool savedOk = false;
+        const int savedId = m_settings->value(QString::fromLatin1(SELECTED_SERVER_KEY), -1).toInt(&savedOk);
+        m_selectedServerId = (savedOk && savedId >= 0) ? savedId : -1;
         if (!m_token.isEmpty()) {
             m_hasSubscription = m_settings->value(QString::fromLatin1(HAS_SUB_KEY), false).toBool();
         }
@@ -1917,9 +1920,15 @@ void NvoApiController::refreshServers()
             // Запомненного сервера в свежем списке нет (убран или для этой сети список другой) — «Авто»,
             // иначе подключение упиралось бы в отказ сервера. Пустой список выбор не сбрасывает:
             // серверов нет вовсе (например, подписка кончилась), и выбор пригодится, когда они вернутся.
-            if (m_selectedServerId >= 0 && m_serversModel->count() > 0
-                && m_serversModel->indexOfServerId(m_selectedServerId) < 0) {
-                setSelectedServerId(-1);
+            if (m_selectedServerId >= 0 && m_serversModel->count() > 0) {
+                if (m_serversModel->indexOfServerId(m_selectedServerId) < 0) {
+                    setSelectedServerId(-1);
+                } else {
+                    // 21.12.2026: запомненный сервер в списке есть. Окно берёт его имя из списка, а подпись
+                    // пересчитывает только по этому сигналу: без него после перезапуска на главном экране
+                    // оставалось «Авто», хотя подключение шло к запомненному серверу.
+                    emit selectedServerChanged();
+                }
             }
         }
         emit serversUpdated();
