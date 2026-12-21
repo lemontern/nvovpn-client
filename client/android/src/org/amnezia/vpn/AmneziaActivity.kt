@@ -95,6 +95,10 @@ class AmneziaActivity : QtActivity() {
     // Запрос разрешения VPN: показано ли уже окно и какой запуск выполнить после разрешения (см. checkVpnPermission).
     private var vpnPermissionRequestActive = false
     private var pendingAfterVpnPermission: (() -> Unit)? = null
+    // Вопрос про уведомления (Android 13+): показано ли уже окно и что выполнить после ответа
+    // (см. checkNotificationPermission).
+    private var notificationCheckActive = false
+    private var pendingAfterNotificationCheck: (() -> Unit)? = null
     private val permissionRequestHandlers = mutableMapOf<Int, PermissionRequestHandler>()
 
     private var isActivityResumed = false
@@ -681,7 +685,22 @@ class AmneziaActivity : QtActivity() {
             !isNotificationPermissionGranted() &&
             !Prefs.load<Boolean>(PREFS_NOTIFICATION_PERMISSION_ASKED)
         ) {
-            showNotificationPermissionDialog(onChecked)
+            // Пока человек читает вопрос, приложение успевает запросить запуск ещё раз (сторож рукопожатия AWG
+            // уводит на запасной путь). Раньше каждый запуск показывал своё окно: второе ложилось поверх первого,
+            // а ответ в нижнем окне последним поднимал устаревший конфиг первой попытки. Теперь окно одно, после
+            // ответа выполняется последний запрошенный запуск — как у разрешения VPN.
+            pendingAfterNotificationCheck = onChecked
+            if (notificationCheckActive) {
+                Log.d(TAG, "Notification permission dialog is already shown, keeping the latest start request")
+                return
+            }
+            notificationCheckActive = true
+            showNotificationPermissionDialog {
+                notificationCheckActive = false
+                val latestStart = pendingAfterNotificationCheck
+                pendingAfterNotificationCheck = null
+                latestStart?.invoke()
+            }
         } else {
             onChecked()
         }
@@ -709,6 +728,11 @@ class AmneziaActivity : QtActivity() {
                         onAny = onChecked
                     )
                 )
+            }
+            .setOnCancelListener {
+                // Окно закрыли, не ответив (кнопка «Назад», касание мимо): вопрос зададим при следующем запуске,
+                // а этот запуск не бросаем — раньше подключение в таком случае молча не начиналось.
+                onChecked()
             }
             .show()
     }
