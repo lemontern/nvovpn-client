@@ -119,6 +119,7 @@ void VpnConnection::onConnectionStateChanged(Vpn::ConnectionState state)
     IpcClient::withInterface([&](QSharedPointer<IpcInterfaceReplica> iface) {
         switch (state) {
             case Vpn::ConnectionState::Connected: {
+                const QWeakPointer<VpnProtocol> protocolAtEntry = m_vpnProtocol;
                 iface->resetIpStack();
 
                 auto flushDns = iface->flushDns();
@@ -126,6 +127,13 @@ void VpnConnection::onConnectionStateChanged(Vpn::ConnectionState state)
                     qDebug() << "VpnConnection::onConnectionStateChanged: Successfully flushed DNS";
                 else
                     qWarning() << "VpnConnection::onConnectionStateChanged: Failed to flush DNS";
+
+                // 22.12.2026: ожидание ответа службы крутит вложенный цикл событий, и в нём может выполниться
+                // отключение («Отключить» в тот миг, когда туннель только что поднялся). Протокола тогда уже нет —
+                // раньше строки ниже обращались к нему по пустому указателю. Маршруты снятого туннеля не нужны.
+                if (m_vpnProtocol.isNull() || protocolAtEntry.toStrongRef() != m_vpnProtocol) {
+                    break;
+                }
 
                 if (!ContainerUtils::isAwgContainer(container) && container != DockerContainer::WireGuard) {
                     QString dns1 = m_vpnConfiguration.value(configKey::dns1).toString();
@@ -537,6 +545,13 @@ void VpnConnection::reconnectToVpn() {
 
     m_startError = ErrorCode::NoError;
     m_vpnProtocol->stop();
+#ifdef AMNEZIA_DESKTOP
+    // 22.12.2026: stop() ждёт службу во вложенном цикле событий; если за это время нажали «Отключить», протокола
+    // уже нет — раньше следующая строка обращалась к нему по пустому указателю.
+    if (m_vpnProtocol.isNull()) {
+        return;
+    }
+#endif
     if (ErrorCode err = m_vpnProtocol->start(); err != ErrorCode::NoError) {
         m_startError = err;
         setConnectionState(Vpn::ConnectionState::Error);
@@ -581,7 +596,20 @@ void VpnConnection::disconnectFromVpn()
 }
 
 void VpnConnection::setConnectionState(Vpn::ConnectionState state) {
+#ifdef AMNEZIA_DESKTOP
+    // 22.12.2026, только настольная сборка со службой: там обработка состояния ждёт ответов службы, и за это время
+    // может прийти и полностью примениться более новое состояние. Раньше прежнее после этого всё равно выставлялось
+    // поверх: «Отключить» в миг подъёма туннеля давало «отключено», а следом устаревшее «подключено» — экран
+    // показывал защиту при снятом туннеле. Теперь состояние, которое за время обработки успело устареть, не
+    // применяется. В остальных сборках обработка состояния ничего не ждёт, и код там прежний.
+    const quint64 change = ++m_stateChangeCount;
     onConnectionStateChanged(state);
+    if (change != m_stateChangeCount) {
+        return;
+    }
+#else
+    onConnectionStateChanged(state);
+#endif
 
     if (state == Vpn::Disconnected && m_connectionState == Vpn::Reconnecting)
         return;
