@@ -134,10 +134,23 @@ ErrorCode XrayProtocol::start()
         qDebug() << "XrayProtocol: patched legacy inbound listen address to 127.0.0.1";
     }
 
+    // 22.12.2026: каждый вызов службы с ожиданием ответа крутит вложенный цикл событий, и в нём может выполниться
+    // отключение: туннель снят, а объект протокола, как правило, тут же удалён. Раньше код после ожидания продолжал
+    // подъём — на освобождённой памяти: «Отключить», нажатое во время «Подключение…», роняло приложение с
+    // повреждением кучи, а если не роняло, то поднимало туннель и защиту уже после отключения. Теперь после каждого
+    // ожидания в start(), startTun2Socks() и setupRouting() проверяется, что объект ещё существует и туннель с тех
+    // пор не снимали (m_stopCount); иначе подъём прекращается без ошибки — всё начатое уже снял stop().
+    const QPointer<XrayProtocol> self(this);
+    const quint64 stopCountAtEntry = m_stopCount;
+
     return IpcClient::withInterface(
             [&](QSharedPointer<IpcInterfaceReplica> iface) {
                 auto xrayStart = iface->xrayStart(xrayConfigStr);
-                if (!xrayStart.waitForFinished() || !xrayStart.returnValue()) {
+                const bool started = xrayStart.waitForFinished() && xrayStart.returnValue();
+                if (self.isNull() || self->m_stopCount != stopCountAtEntry) {
+                    return ErrorCode::NoError;   // туннель сняли, пока служба запускала ядро
+                }
+                if (!started) {
                     qCritical() << "Failed to start xray";
                     return ErrorCode::XrayExecutableCrashed;
                 }
@@ -149,6 +162,12 @@ ErrorCode XrayProtocol::start()
 void XrayProtocol::stop()
 {
     qDebug() << "XrayProtocol::stop()";
+
+    // 22.12.2026: всё, что начато до этого вызова и сейчас ждёт ответа службы, дальше не продолжается.
+    ++m_stopCount;
+    // Вызовы службы ниже ждут ответа во вложенном цикле событий. В нём может прийти второе отключение (двойное
+    // нажатие «Отключить»): оно снимет туннель само и удалит этот объект — тогда первому здесь делать уже нечего.
+    const QPointer<XrayProtocol> self(this);
 
     IpcClient::withInterface([](QSharedPointer<IpcInterfaceReplica> iface) {
         auto disableKillSwitch = iface->disableKillSwitch();
@@ -172,37 +191,61 @@ void XrayProtocol::stop()
             qWarning() << "Failed to stop xray";
     });
 
-    if (m_tun2socksProcess) {
-        m_tun2socksProcess->blockSignals(true);
+    if (self.isNull()) {
+        return;
+    }
+
+    // Указатель на процесс сбрасываем сразу, а дальше работаем с его копией: с этого мига отложенные обработчики
+    // процесса ничего не делают, и повторный вход в stop() не трогает процесс второй раз. Вызовы к процессу и их
+    // порядок прежние.
+    if (const QSharedPointer<IpcProcessInterfaceReplica> process = m_tun2socksProcess) {
+        m_tun2socksProcess.reset();
+        process->blockSignals(true);
 
 #ifndef Q_OS_WIN
-        m_tun2socksProcess->terminate();
-        auto waitForFinished = m_tun2socksProcess->waitForFinished(1000);
+        process->terminate();
+        auto waitForFinished = process->waitForFinished(1000);
         if (!waitForFinished.waitForFinished() || !waitForFinished.returnValue()) {
             qWarning() << "Failed to terminate tun2socks. Killing the process...";
-            m_tun2socksProcess->kill();
+            process->kill();
         }
 #else
         // terminate does not do anything useful on Windows
         // so just kill the process
-        m_tun2socksProcess->kill();
+        process->kill();
 #endif
 
-        m_tun2socksProcess->close();
-        m_tun2socksProcess.reset();
+        process->close();
     }
 
+    if (self.isNull()) {
+        return;   // объект удалён, пока ждали завершения процесса
+    }
     setConnectionState(Vpn::ConnectionState::Disconnected);
 }
 
 ErrorCode XrayProtocol::startTun2Socks()
 {
-    m_tun2socksProcess = IpcClient::CreatePrivilegedProcess();
-    // 22.12.2026: если служба не ответила, реплики процесса нет вовсе — раньше следующая строка в таком случае
-    // обращалась по пустому указателю.
-    if (!m_tun2socksProcess || !m_tun2socksProcess->waitForSource()) {
-        return ErrorCode::AmneziaServiceConnectionFailed;
+    // 22.12.2026: туннель могут снять, пока служба создаёт процесс (см. пояснение в start()).
+    const QPointer<XrayProtocol> self(this);
+    const quint64 stopCountAtEntry = m_stopCount;
+    const auto stopped = [&self, stopCountAtEntry]() { return self.isNull() || self->m_stopCount != stopCountAtEntry; };
+
+    // Реплику процесса сначала получаем в локальную переменную: если туннель за это время сняли, записывать её уже
+    // некуда, и процесс не запускается.
+    const QSharedPointer<IpcProcessInterfaceReplica> createdProcess = IpcClient::CreatePrivilegedProcess();
+    if (stopped()) {
+        return ErrorCode::NoError;
     }
+    // Если служба не ответила, реплики процесса нет вовсе — раньше следующая строка в таком случае обращалась по
+    // пустому указателю.
+    if (!createdProcess || !createdProcess->waitForSource()) {
+        return stopped() ? ErrorCode::NoError : ErrorCode::AmneziaServiceConnectionFailed;
+    }
+    if (stopped()) {
+        return ErrorCode::NoError;
+    }
+    m_tun2socksProcess = createdProcess;
 
     const QString proxyUrl = QString("socks5://%1:%2@127.0.0.1:%3").arg(m_socksUser, m_socksPassword, QString::number(m_socksPort));
 
@@ -217,18 +260,23 @@ ErrorCode XrayProtocol::startTun2Socks()
     // Раньше обработчик вывода в таком случае обращался к реплике по пустому указателю: приложение падало при
     // отключении, если tun2socks что-то написал в последние мгновения перед остановкой. Теперь обработчик, чей
     // процесс больше не текущий (снят либо заменён новым запуском), ничего не делает. Объекта протокола после
-    // ожидания тоже может уже не быть — это проверяется первым.
+    // ожидания тоже может уже не быть — это проверяется первым. Туннель считается снятым с первой строки stop()
+    // (m_stopCount), а не с момента сброса указателя: иначе обработчик, вклинившийся в ожидания самого stop(),
+    // успевал бы настроить маршруты и защиту прямо во время снятия, и они оставались бы после отключения.
     const QWeakPointer<IpcProcessInterfaceReplica> startedProcess = m_tun2socksProcess;
+    const quint64 stopCountAtStart = m_stopCount;
 
     connect(
             m_tun2socksProcess.data(), &IpcProcessInterfaceReplica::readyReadStandardError, this, 
-            [this, startedProcess]() {
+            [this, startedProcess, stopCountAtStart]() {
                 const QSharedPointer<IpcProcessInterfaceReplica> process = startedProcess.toStrongRef();
-                if (!process || process != m_tun2socksProcess) {
+                if (!process || process != m_tun2socksProcess || m_stopCount != stopCountAtStart) {
                     return;
                 }
                 const QPointer<XrayProtocol> self(this);
-                const auto stale = [&self, &process]() { return self.isNull() || process != self->m_tun2socksProcess; };
+                const auto stale = [&self, &process, stopCountAtStart]() {
+                    return self.isNull() || process != self->m_tun2socksProcess || self->m_stopCount != stopCountAtStart;
+                };
 
                 auto readAllStandardError = process->readAllStandardError();
                 if (!readAllStandardError.waitForFinished()) {
@@ -253,6 +301,9 @@ ErrorCode XrayProtocol::startTun2Socks()
                     }
                     if (res != ErrorCode::NoError) {
                         stop();
+                        if (self.isNull()) {
+                            return;   // пока снимали туннель после ошибки, объект удалили (нажали «Отключить»)
+                        }
                         setLastError(res);
                     } else {
                         setConnectionState(Vpn::ConnectionState::Connected);
@@ -263,11 +314,11 @@ ErrorCode XrayProtocol::startTun2Socks()
 
     connect(
             m_tun2socksProcess.data(), &IpcProcessInterfaceReplica::finished, this,
-            [this, startedProcess](int exitCode, QProcess::ExitStatus exitStatus) {
+            [this, startedProcess, stopCountAtStart](int exitCode, QProcess::ExitStatus exitStatus) {
                 // 22.12.2026: процесс уже снят stop() либо заменён новым запуском — это не сбой, сообщать не о чем.
                 // Раньше при снятом процессе обработчик шёл дальше: повторный stop() и ошибка после обычного отключения.
                 const QSharedPointer<IpcProcessInterfaceReplica> process = startedProcess.toStrongRef();
-                if (!process || process != m_tun2socksProcess) {
+                if (!process || process != m_tun2socksProcess || m_stopCount != stopCountAtStart) {
                     return;
                 }
                 const QPointer<XrayProtocol> self(this);
@@ -279,7 +330,7 @@ ErrorCode XrayProtocol::startTun2Socks()
                 if (readOut.waitForFinished()) {
                     resourceBusy = readOut.returnValue().contains("resource busy");
                 }
-                if (self.isNull() || process != self->m_tun2socksProcess) {
+                if (self.isNull() || process != self->m_tun2socksProcess || self->m_stopCount != stopCountAtStart) {
                     return;   // пока ждали ответа службы, туннель сняли
                 }
 
@@ -289,14 +340,18 @@ ErrorCode XrayProtocol::startTun2Socks()
                                       .arg(m_tun2socksRetryCount)
                                       .arg(maxTun2SocksRetries)
                                       .arg(tun2socksRetryDelayMs);
-                    QTimer::singleShot(tun2socksRetryDelayMs, this, [this, startedProcess]() {
+                    QTimer::singleShot(tun2socksRetryDelayMs, this, [this, startedProcess, stopCountAtStart]() {
                         // За паузу туннель могли снять или поднять заново — тогда повторять нечего.
                         const QSharedPointer<IpcProcessInterfaceReplica> finishedProcess = startedProcess.toStrongRef();
-                        if (!finishedProcess || finishedProcess != m_tun2socksProcess) {
+                        if (!finishedProcess || finishedProcess != m_tun2socksProcess || m_stopCount != stopCountAtStart) {
                             return;
                         }
+                        const QPointer<XrayProtocol> self(this);
                         if (ErrorCode err = startTun2Socks(); err != ErrorCode::NoError) {
                             stop();
+                            if (self.isNull()) {
+                                return;
+                            }
                             setLastError(err);
                         }
                     });
@@ -311,6 +366,9 @@ ErrorCode XrayProtocol::startTun2Socks()
                     qCritical() << QString("Tun2socks process was closed with %1 exit code").arg(exitCode);
                 }
                 stop();
+                if (self.isNull()) {
+                    return;
+                }
                 setLastError(ErrorCode::Tun2SockExecutableCrashed);
             },
             Qt::QueuedConnection);
@@ -321,8 +379,16 @@ ErrorCode XrayProtocol::startTun2Socks()
 
 ErrorCode XrayProtocol::setupRouting()
 {
+    // 22.12.2026: туннель могут снять и посреди настройки (см. пояснение в start()). Тогда следующие шаги — TUN,
+    // DNS, защита от утечек, маршруты, IPv6 — делать нельзя: они остались бы включёнными после отключения. Что
+    // успело выполниться раньше, уже снял stop(). Возвращаемое значение в этом случае вызывающему не нужно: он сам
+    // проверяет, что туннель сняли.
+    const QPointer<XrayProtocol> self(this);
+    const quint64 stopCountAtEntry = m_stopCount;
+
     return IpcClient::withInterface(
-            [this](QSharedPointer<IpcInterfaceReplica> iface) -> ErrorCode {
+            [this, self, stopCountAtEntry](QSharedPointer<IpcInterfaceReplica> iface) -> ErrorCode {
+                const auto stopped = [&self, stopCountAtEntry]() { return self.isNull() || self->m_stopCount != stopCountAtEntry; };
 #ifdef Q_OS_WIN
                 const int inetAdapterIndex = NetworkUtilities::AdapterIndexTo(QHostAddress(m_remoteAddress));
 #endif
@@ -331,10 +397,16 @@ ErrorCode XrayProtocol::setupRouting()
                     qCritical() << "Failed to assign IP address for TUN";
                     return ErrorCode::InternalError;
                 }
+                if (stopped()) {
+                    return ErrorCode::InternalError;
+                }
 
                 auto updateResolvers = iface->updateResolvers(tunName, m_dnsServers);
                 if (!updateResolvers.waitForFinished() || !updateResolvers.returnValue()) {
                     qCritical() << "Failed to set DNS resolvers for TUN";
+                    return ErrorCode::InternalError;
+                }
+                if (stopped()) {
                     return ErrorCode::InternalError;
                 }
 
@@ -364,6 +436,9 @@ ErrorCode XrayProtocol::setupRouting()
                             qCritical() << "Failed to enable killswitch";
                             return ErrorCode::InternalError;
                         }
+                        if (stopped()) {
+                            return ErrorCode::InternalError;
+                        }
                     } else
                         qWarning() << "Failed to get vpnAdapterIndex. Killswitch disabled";
                 }
@@ -377,11 +452,17 @@ ErrorCode XrayProtocol::setupRouting()
                         qCritical() << "Failed to set routes for TUN";
                         return ErrorCode::InternalError;
                     }
+                    if (stopped()) {
+                        return ErrorCode::InternalError;
+                    }
                 }
 
                 auto StopRoutingIpv6 = iface->StopRoutingIpv6();
                 if (!StopRoutingIpv6.waitForFinished() || !StopRoutingIpv6.returnValue()) {
                     qCritical() << "Failed to disable IPv6 routing";
+                    return ErrorCode::InternalError;
+                }
+                if (stopped()) {
                     return ErrorCode::InternalError;
                 }
 

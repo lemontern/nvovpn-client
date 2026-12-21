@@ -35,6 +35,9 @@ private:
     int m_socksPort = 10808;
 
     QSharedPointer<IpcProcessInterfaceReplica> m_tun2socksProcess;
+    // 22.12.2026: сколько раз туннель снимали (stop()). Код, который ждал ответа службы, сверяет это число с тем,
+    // что запомнил до ожидания: изменилось — туннель за это время сняли, продолжать подъём нельзя.
+    quint64 m_stopCount = 0;
     int m_tun2socksRetryCount = 0;
     static constexpr int maxTun2SocksRetries = 5;
     static constexpr int tun2socksRetryDelayMs = 400;
