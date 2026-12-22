@@ -154,8 +154,17 @@ void VpnConnection::onConnectionStateChanged(Vpn::ConnectionState state)
                         iface->routeDeleteList(m_vpnProtocol->vpnGateway(), QStringList() << "0.0.0.0");
                         RouteMode routeMode = m_appSettingsRepository->routeMode();
                         if (routeMode == amnezia::RouteMode::VpnOnlyForwardSites) {
-                            QTimer::singleShot(1000, m_vpnProtocol.data(),
-                                               [this, routeMode]() { addSitesRoutes(m_vpnProtocol->vpnGateway(), routeMode); });
+                            QTimer::singleShot(1000, m_vpnProtocol.data(), [this, routeMode]() {
+                                // Туннель за эту секунду могли снять: указатель на протокол в слое уже пуст, а сам
+                                // объект ещё жив — его деструктор ждёт службу, и таймер срабатывает в этом ожидании.
+                                // Раньше строка ниже обращалась по пустому указателю, и приложение падало.
+                                // Если же туннель ещё только снимается или упал сам (состояние слоя уже не
+                                // «подключено»), маршруты сайтов в него добавлять тоже незачем.
+                                if (m_vpnProtocol.isNull() || m_connectionState != Vpn::ConnectionState::Connected) {
+                                    return;
+                                }
+                                addSitesRoutes(m_vpnProtocol->vpnGateway(), routeMode);
+                            });
                         } else if (routeMode == amnezia::RouteMode::VpnAllExceptSites) {
                             iface->routeAddList(m_vpnProtocol->vpnGateway(), QStringList() << "0.0.0.0/1");
                             iface->routeAddList(m_vpnProtocol->vpnGateway(), QStringList() << "128.0.0.0/1");
