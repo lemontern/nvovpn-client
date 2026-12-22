@@ -54,20 +54,24 @@ void WindowsNetworkWatcher::initialize() {
   logger.debug() << "initialize";
 
 
+  // NvoVPN (22.12.2026): подписка на события Wi-Fi и окно событий питания независимы. Раньше при неудаче любой
+  // из двух подписок Wi-Fi функция выходила, и окно питания ниже не создавалось: на компьютере, где служба WLAN
+  // не запущена (настольный ПК без Wi-Fi, виртуальная машина), приложение не получало сигнал пробуждения и после
+  // сна не переподключалось вовсе.
   DWORD negotiatedVersion;
-  if (WlanOpenHandle(2, nullptr, &negotiatedVersion, &m_wlanHandle) !=
+  HANDLE wlanHandle = nullptr;
+  if (WlanOpenHandle(2, nullptr, &negotiatedVersion, &wlanHandle) !=
       ERROR_SUCCESS) {
     WindowsUtils::windowsLog("Failed to open the WLAN handle");
-    return;
-  }
-
-  DWORD prefNotifSource;
-  if (WlanRegisterNotification(m_wlanHandle, WLAN_NOTIFICATION_SOURCE_MSM,
-                               true /* ignore duplicates */,
-                               (WLAN_NOTIFICATION_CALLBACK)wlanCallback, this,
-                               nullptr, &prefNotifSource) != ERROR_SUCCESS) {
-    WindowsUtils::windowsLog("Failed to register a wlan callback");
-    return;
+  } else {
+    m_wlanHandle = wlanHandle;
+    DWORD prefNotifSource;
+    if (WlanRegisterNotification(m_wlanHandle, WLAN_NOTIFICATION_SOURCE_MSM,
+                                 true /* ignore duplicates */,
+                                 (WLAN_NOTIFICATION_CALLBACK)wlanCallback, this,
+                                 nullptr, &prefNotifSource) != ERROR_SUCCESS) {
+      WindowsUtils::windowsLog("Failed to register a wlan callback");
+    }
   }
 
   const wchar_t* className = L"PowerMonitorClass";
