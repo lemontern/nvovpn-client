@@ -42,6 +42,12 @@ public:
 
     QSharedPointer<VpnProtocol> vpnProtocol() const;
 
+#ifdef AMNEZIA_DESKTOP
+    // Ждёт, пока слой подключения закончит текущую операцию и все, что стоят за ней в очереди (см. m_operationQueue).
+    // Вызывается из другого потока — при выходе из приложения, после запроса на отключение. false — не дождались.
+    bool waitForOperationsFinished(int timeoutMs) const;
+#endif
+
     const QString &remoteAddress() const;
     void addSitesRoutes(const QString &gw, amnezia::RouteMode mode);
 
@@ -97,6 +103,49 @@ private:
    // у себя не записывает, поэтому lastError() раньше отдавал неинициализированное поле протокола — в окне ошибки
    // стояло случайное число. Читается из потока интерфейса, пишется в потоке подключения.
    std::atomic<ErrorCode> m_startError { ErrorCode::NoError };
+
+#ifdef AMNEZIA_DESKTOP
+   // Очередь операций (только настольная сборка со службой). Подключение, отключение и переподключение ждут
+   // ответов службы, а каждое такое ожидание крутит вложенный цикл событий — в нём раньше могла начаться следующая
+   // операция, не дожидаясь конца текущей: новое подключение внутри ещё идущего отключения, отключение внутри
+   // обработки «подключено» и так далее. Теперь операция, пришедшая, пока слой занят, встаёт в очередь и
+   // выполняется после того, как текущая закончится полностью. Порядок запросов сохраняется.
+   struct QueuedOperation
+   {
+       enum class Kind { Connect, Disconnect, Reconnect };
+       Kind kind = Kind::Disconnect;
+       QString serverId;
+       DockerContainer container = DockerContainer::None;
+       QJsonObject vpnConfiguration;
+   };
+   // Отмечает на время своей жизни, что слой занят: идёт операция либо обработка состояния.
+   class OperationScope
+   {
+   public:
+       explicit OperationScope(VpnConnection *connection);
+       ~OperationScope();
+       OperationScope(const OperationScope &) = delete;
+       OperationScope &operator=(const OperationScope &) = delete;
+
+   private:
+       VpnConnection *m_connection;
+   };
+
+   QList<QueuedOperation> m_operationQueue;
+   int m_operationDepth = 0;              // сколько операций и обработок состояния этого слоя сейчас на стеке потока
+   bool m_disconnectRunning = false;      // на стеке — отключение: второе такое же, пришедшее следом, не нужно
+   bool m_drainScheduled = false;
+   bool m_dispatchingFromQueue = false;   // очередь вызывает операцию, чей черёд настал: в очередь её больше не ставить
+   // Слой свободен: ничего не выполняется и очередь пуста. Читается из потока окна при выходе из приложения.
+   std::atomic<bool> m_operationsIdle { true };
+
+   bool enqueueIfBusy(const QueuedOperation &operation);   // true — операция поставлена в очередь либо не нужна
+   // В очереди уже стоит «отключить» или новое «подключить»: итог текущей попытки (ошибка запуска, «подключено»)
+   // окну показывать незачем — следующая операция сама объявит новое состояние.
+   bool supersededByQueuedOperation() const;
+   void scheduleOperationQueue();
+   void runOperationQueue();
+#endif
 
    void createProtocolConnections();
 

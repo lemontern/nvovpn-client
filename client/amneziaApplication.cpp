@@ -64,6 +64,13 @@ AmneziaApplication::~AmneziaApplication()
         QMetaObject::invokeMethod(m_vpnConnection.get(), "disconnectSlots", Qt::BlockingQueuedConnection);
         
         QMetaObject::invokeMethod(m_vpnConnection.get(), "disconnectFromVpn", Qt::BlockingQueuedConnection);
+
+        // Если слой подключения в этот миг был занят другой операцией (подъём туннеля, переподключение, обработка
+        // состояния), отключение встало в его очередь и ещё не выполнено. Поток нельзя останавливать, пока очередь
+        // не опустеет: иначе туннель и защита остались бы поднятыми после выхода из приложения.
+        if (!m_vpnConnection->waitForOperationsFinished(15000)) {
+            qWarning() << "AmneziaApplication: the connection layer has not finished its operations before exit";
+        }
     }
 #endif
 

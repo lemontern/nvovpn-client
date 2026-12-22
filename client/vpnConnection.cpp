@@ -17,6 +17,9 @@
 #ifdef AMNEZIA_DESKTOP
     #include "core/utils/ipcClient.h"
     #include <core/protocols/wireGuardProtocol.h>
+    #include <QElapsedTimer>
+    #include <QScopeGuard>
+    #include <QThread>
 #endif
 
 #ifdef Q_OS_ANDROID
@@ -271,6 +274,18 @@ QSharedPointer<VpnProtocol> VpnConnection::vpnProtocol() const
 
 void VpnConnection::disconnectSlots()
 {
+#ifdef AMNEZIA_DESKTOP
+    // Вызывается только при выходе из приложения. Подключения и переподключения, которые ещё стоят в очереди,
+    // выполнять уже незачем: следом придёт отключение, и поднятый на миг туннель тут же пришлось бы снимать.
+    for (qsizetype i = m_operationQueue.size() - 1; i >= 0; --i) {
+        if (m_operationQueue.at(i).kind != QueuedOperation::Kind::Disconnect) {
+            m_operationQueue.removeAt(i);
+        }
+    }
+    if (m_operationDepth == 0 && m_operationQueue.isEmpty()) {
+        m_operationsIdle.store(true);
+    }
+#endif
     if (m_vpnProtocol) {
         m_vpnProtocol->disconnect();
     }
@@ -298,8 +313,149 @@ Vpn::ConnectionState VpnConnection::connectionState() const
     return m_connectionState;
 }
 
+#ifdef AMNEZIA_DESKTOP
+VpnConnection::OperationScope::OperationScope(VpnConnection *connection) : m_connection(connection)
+{
+    ++m_connection->m_operationDepth;
+    m_connection->m_operationsIdle.store(false);
+}
+
+VpnConnection::OperationScope::~OperationScope()
+{
+    if (--m_connection->m_operationDepth > 0) {
+        return;
+    }
+    if (m_connection->m_operationQueue.isEmpty()) {
+        m_connection->m_operationsIdle.store(true);
+    } else {
+        // Не выполняем следующую операцию прямо здесь: этот код может стоять на стеке внутри обработчика самого
+        // протокола (состояние приходит его сигналом), а отключение удаляет объект протокола. Следующая операция
+        // начнётся из цикла событий, когда стек развернётся.
+        m_connection->scheduleOperationQueue();
+    }
+}
+
+bool VpnConnection::enqueueIfBusy(const QueuedOperation &operation)
+{
+    if (m_dispatchingFromQueue) {
+        m_dispatchingFromQueue = false;   // эту операцию вызвала сама очередь: её черёд настал
+        return false;
+    }
+    // Слой свободен, только если на стеке ничего нет и очередь пуста. При непустой очереди новая операция встаёт
+    // в её конец, даже если в этот миг ничего не выполняется (следующая из очереди ещё ждёт своего события):
+    // иначе команда, пришедшая позже, обогнала бы стоящие в очереди.
+    if (m_operationDepth == 0 && m_operationQueue.isEmpty()) {
+        return false;
+    }
+    if (operation.kind == QueuedOperation::Kind::Reconnect) {
+        // Переподключение имеет смысл, только если в миг сигнала туннель был поднят. Так было и раньше: сигнал
+        // смены сети или пробуждения, пришедший во время подъёма, снятия или другого переподключения, отбрасывался.
+        // Проверяем сейчас, а не когда дойдёт очередь: иначе сигнал, пришедший во время обработки «подключено»,
+        // запустил бы второе переподключение сразу после первого.
+        if (m_vpnProtocol.isNull() || m_connectionState != Vpn::ConnectionState::Connected) {
+            qDebug() << "VpnConnection: a reconnect signal is ignored, the tunnel is not in the connected state";
+            return true;
+        }
+        if (!m_operationQueue.isEmpty() && m_operationQueue.last().kind == QueuedOperation::Kind::Reconnect) {
+            return true;   // такое же переподключение уже стоит в очереди последним
+        }
+    }
+    if (operation.kind == QueuedOperation::Kind::Disconnect) {
+        // Второе «отключить» подряд (двойное нажатие) ничего не добавляет: первое либо уже снимает туннель, либо
+        // стоит в очереди последним.
+        const bool alreadyRequested = m_operationQueue.isEmpty()
+                ? m_disconnectRunning
+                : m_operationQueue.last().kind == QueuedOperation::Kind::Disconnect;
+        if (alreadyRequested) {
+            qDebug() << "VpnConnection: the layer is busy, a repeated disconnect request is dropped";
+            return true;
+        }
+    }
+    m_operationQueue.append(operation);
+    m_operationsIdle.store(false);
+    qDebug() << "VpnConnection: the layer is busy, the operation is queued; queue length" << m_operationQueue.size();
+    if (m_operationDepth == 0) {
+        scheduleOperationQueue();   // на стеке ничего нет: очередь разбирает событие (обычно оно уже назначено)
+    }
+    return true;
+}
+
+bool VpnConnection::supersededByQueuedOperation() const
+{
+    for (const QueuedOperation &operation : m_operationQueue) {
+        if (operation.kind != QueuedOperation::Kind::Reconnect) {
+            return true;   // «отключить» или новое «подключить»; переподключение итог попытки не отменяет
+        }
+    }
+    return false;
+}
+
+void VpnConnection::scheduleOperationQueue()
+{
+    if (m_drainScheduled) {
+        return;
+    }
+    m_drainScheduled = true;
+    QMetaObject::invokeMethod(this, [this]() { runOperationQueue(); }, Qt::QueuedConnection);
+}
+
+void VpnConnection::runOperationQueue()
+{
+    m_drainScheduled = false;
+    if (m_operationDepth > 0) {
+        return;   // слой снова занят (например, обрабатывает состояние от протокола): очередь запустит конец этой работы
+    }
+    if (m_operationQueue.isEmpty()) {
+        m_operationsIdle.store(true);
+        return;
+    }
+    // Одна операция за раз: когда она закончится, её OperationScope запустит следующую.
+    const QueuedOperation operation = m_operationQueue.takeFirst();
+    m_dispatchingFromQueue = true;
+    switch (operation.kind) {
+    case QueuedOperation::Kind::Connect:
+        connectToVpn(operation.serverId, operation.container, operation.vpnConfiguration);
+        break;
+    case QueuedOperation::Kind::Disconnect:
+        disconnectFromVpn();
+        break;
+    case QueuedOperation::Kind::Reconnect:
+        reconnectToVpn();
+        break;
+    }
+    m_dispatchingFromQueue = false;
+}
+
+bool VpnConnection::waitForOperationsFinished(int timeoutMs) const
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (!m_operationsIdle.load()) {
+        if (timer.elapsed() >= timeoutMs) {
+            return false;
+        }
+        QThread::msleep(10);
+    }
+    return true;
+}
+#endif
+
 void VpnConnection::connectToVpn(const QString &serverId, DockerContainer container, const QJsonObject &vpnConfiguration)
 {
+#ifdef AMNEZIA_DESKTOP
+    {
+        QueuedOperation operation;
+        operation.kind = QueuedOperation::Kind::Connect;
+        operation.serverId = serverId;
+        operation.container = container;
+        operation.vpnConfiguration = vpnConfiguration;
+        if (enqueueIfBusy(operation)) {
+            return;
+        }
+    }
+    const OperationScope operationScope(this);
+#endif
+
     m_startError = ErrorCode::NoError;   // новая попытка: ошибка запуска прошлой к ней не относится
 
     if (!m_appSettingsRepository || !m_serversRepository) {
@@ -351,6 +507,16 @@ void VpnConnection::connectToVpn(const QString &serverId, DockerContainer contai
     createProtocolConnections();
 
     if (ErrorCode err = m_vpnProtocol->start(); err != ErrorCode::NoError) {
+#ifdef AMNEZIA_DESKTOP
+        if (supersededByQueuedOperation()) {
+            // Пока попытка ждала службу, человек нажал «Отключить» либо начато новое подключение — оно стоит в
+            // очереди и выполнится следующим. Ошибку отменённой попытки не показываем: так было и раньше, когда
+            // отключение выполнялось прямо в этом ожидании и запуск после него выходил без ошибки.
+            qWarning() << "VpnConnection: the start failed with code" << static_cast<int>(err)
+                       << "but the attempt is superseded by a queued operation, the error is not reported";
+            return;
+        }
+#endif
         m_startError = err;   // до смены состояния: окно ошибки спросит код сразу по ней
         setConnectionState(Vpn::ConnectionState::Error);
         emit vpnProtocolError(err);
@@ -530,6 +696,17 @@ QString VpnConnection::bytesPerSecToText(quint64 bytes)
 }
 
 void VpnConnection::reconnectToVpn() {
+#ifdef AMNEZIA_DESKTOP
+    {
+        QueuedOperation operation;
+        operation.kind = QueuedOperation::Kind::Reconnect;
+        if (enqueueIfBusy(operation)) {
+            return;   // когда дойдёт очередь, условия ниже проверятся заново: переподключать, возможно, уже нечего
+        }
+    }
+    const OperationScope operationScope(this);
+#endif
+
     if (m_vpnProtocol.isNull())
         return;
 
@@ -555,8 +732,21 @@ void VpnConnection::reconnectToVpn() {
     if (m_vpnProtocol.isNull() || protocolAtEntry.toStrongRef() != m_vpnProtocol) {
         return;
     }
+    // Пока снимали туннель, пришло «отключить» или новое «подключить» (стоит в очереди): поднимать туннель заново
+    // незачем — следующая операция его тут же сняла бы. Раньше отключение, пришедшее в это ожидание, выполнялось
+    // сразу, и до запуска дело тоже не доходило.
+    if (supersededByQueuedOperation()) {
+        return;
+    }
 #endif
     if (ErrorCode err = m_vpnProtocol->start(); err != ErrorCode::NoError) {
+#ifdef AMNEZIA_DESKTOP
+        if (supersededByQueuedOperation()) {
+            qWarning() << "VpnConnection: the restart failed with code" << static_cast<int>(err)
+                       << "but the reconnect is superseded by a queued operation, the error is not reported";
+            return;
+        }
+#endif
         m_startError = err;
         setConnectionState(Vpn::ConnectionState::Error);
         emit vpnProtocolError(err);
@@ -565,6 +755,19 @@ void VpnConnection::reconnectToVpn() {
 
 void VpnConnection::disconnectFromVpn()
 {
+#ifdef AMNEZIA_DESKTOP
+    {
+        QueuedOperation operation;
+        operation.kind = QueuedOperation::Kind::Disconnect;
+        if (enqueueIfBusy(operation)) {
+            return;
+        }
+    }
+    const OperationScope operationScope(this);
+    m_disconnectRunning = true;
+    const auto disconnectFinished = qScopeGuard([this]() { m_disconnectRunning = false; });
+#endif
+
 #if defined(Q_OS_IOS) || defined(MACOS_NE)
     // iOS/macOS NE use IosController directly; m_vpnProtocol is not set there.
     IosController::Instance()->disconnectVpn();
@@ -596,6 +799,16 @@ void VpnConnection::disconnectFromVpn()
     m_vpnProtocol->deleteLater();
 #endif
 
+#ifdef AMNEZIA_DESKTOP
+    // Дальше объект протокола удаляется, и его деструктор снимает туннель ещё раз. Сигналы удаляемого протокола слою
+    // уже не нужны: «отключено» он либо объявил в stop() выше, либо его объявит код ниже. Без этого «отключено»
+    // объявлялось дважды, если состояние протокола за время снятия успело смениться (AmneziaWG: ответ о рукопожатии
+    // пришёл уже во время отключения).
+    if (m_vpnProtocol) {
+        disconnect(m_vpnProtocol.data(), nullptr, this, nullptr);
+    }
+#endif
+
     m_vpnProtocol = nullptr;
 
 #ifdef AMNEZIA_DESKTOP
@@ -622,11 +835,35 @@ void VpnConnection::setConnectionState(Vpn::ConnectionState state) {
     // Все остальные состояния применяются как раньше: отбрасывать их нельзя — например, после второго отключения,
     // пришедшего в обработку «отключено», другого «отключено» уже не будет (протокол в этом состоянии и сигнала
     // не даст). В остальных сборках обработка состояния ничего не ждёт, и код там прежний.
+    // Обработка состояния ждёт службу, поэтому на её время слой считается занятым: подключение, отключение и
+    // переподключение, пришедшие в этом ожидании, встают в очередь (см. m_operationQueue) и начинаются, когда
+    // обработка закончится и стек развернётся. Иначе отключение удаляло бы объект протокола прямо из-под его же
+    // обработчика, который и прислал это состояние.
+    const OperationScope operationScope(this);
+    // «Подключено», пришедшее, когда туннель уже снимается, устарело заранее: его не объявляем и работу по нему
+    // (сброс сетевого стека, DNS, маршруты) не делаем. Так бывает у AmneziaWG: ответ службы туннеля о рукопожатии
+    // приходит, когда отключение уже идёт и ждёт службу.
+    if (state == Vpn::ConnectionState::Connected && m_disconnectRunning) {
+        return;
+    }
     const QWeakPointer<VpnProtocol> protocolAtEntry = m_vpnProtocol;
     onConnectionStateChanged(state);
-    if (state == Vpn::ConnectionState::Connected
-        && (m_vpnProtocol.isNull() || protocolAtEntry.toStrongRef() != m_vpnProtocol)) {
+    // «Ошибка» попытки, за которой в очереди уже стоит «отключить» или новое «подключить», окну не нужна так же,
+    // как её «подключено» (ниже): следующая операция сама объявит новое состояние. Уборка по ошибке уже сделана.
+    if (state == Vpn::ConnectionState::Error && supersededByQueuedOperation()) {
         return;
+    }
+    if (state == Vpn::ConnectionState::Connected) {
+        const QSharedPointer<VpnProtocol> protocolNow = m_vpnProtocol;
+        if (protocolNow.isNull() || protocolAtEntry.toStrongRef() != protocolNow) {
+            return;
+        }
+        // За время обработки пришло «отключить» или новое «подключить» (стоит в очереди и выполнится следующим):
+        // «подключено» этой попытки уже не нужно. Как и раньше, окно его не видит — следом идёт «отключение»
+        // либо новое «подключение».
+        if (supersededByQueuedOperation()) {
+            return;
+        }
     }
 #else
     onConnectionStateChanged(state);
