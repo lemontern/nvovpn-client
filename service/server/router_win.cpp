@@ -570,6 +570,10 @@ bool RouterWin::StartRoutingIpv6()
         [](bool &result, bool success) {
             result = result && success;
         }, true);
+        // NvoVPN: удаление маршрутов запущено и идёт в фоне, итога здесь не ждут — как и раньше. Раньше функция при
+        // этом всегда отвечала «не удалось», и приложение на каждой остановке VLESS писало в журнал
+        // «Failed to start routing ipv6». Теперь «не удалось» — только если удаление не было запущено.
+        return true;
     }
 
     return false;
