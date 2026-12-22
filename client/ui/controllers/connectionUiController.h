@@ -78,6 +78,11 @@ private:
     bool m_isConnectionInProgress = false;
     bool m_userInitiatedClose = false;
     bool m_errorAfterActiveState = false;
+#ifdef AMNEZIA_DESKTOP
+    // Нынешнее «отключено» пришло прямо из состояния, в котором туннель поднимался или работал, — без «отключение»
+    // перед ним (см. onConnectionStateChanged()).
+    bool m_droppedFromActiveState = false;
+#endif
     QString m_connectionStateText = tr("Connect");
 
     Vpn::ConnectionState m_state;

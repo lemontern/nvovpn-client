@@ -78,6 +78,16 @@ void ConnectionUiController::onConnectionStateChanged(Vpn::ConnectionState state
     const Vpn::ConnectionState previous = m_state;
     const bool wasActive = previous == Vpn::ConnectionState::Connecting || previous == Vpn::ConnectionState::Connected
             || previous == Vpn::ConnectionState::Reconnecting || previous == Vpn::ConnectionState::Preparing;
+#ifdef AMNEZIA_DESKTOP
+    // 22.12.2026: при сбое из обработчиков протокола VLESS (упал tun2socks, занят TUN, не настроились маршруты)
+    // протокол сначала сам снимает туннель и объявляет «отключено» и только потом — «ошибка». Такая ошибка тоже
+    // пришла от туннеля, который поднимался или работал, хотя прямо перед ней стоит «отключено». Раньше она за
+    // ошибку после активного состояния не считалась, и следующий путь сервера не пробовался: человек оставался
+    // без связи при живом запасном пути. «Отключено» после «отключение» (туннель сняли человек или оркестратор)
+    // сюда не относится.
+    const bool errorFollowsDrop = previous == Vpn::ConnectionState::Disconnected && m_droppedFromActiveState;
+    m_droppedFromActiveState = state == Vpn::ConnectionState::Disconnected && wasActive;
+#endif
     m_state = state;
 
     m_isConnected = false;
@@ -118,7 +128,11 @@ void ConnectionUiController::onConnectionStateChanged(Vpn::ConnectionState state
     case Vpn::ConnectionState::Error: {
         m_isConnectionInProgress = false;
         m_connectionStateText = tr("Connect");
+#ifdef AMNEZIA_DESKTOP
+        m_errorAfterActiveState = wasActive || errorFollowsDrop;
+#else
         m_errorAfterActiveState = wasActive;
+#endif
         emit connectionErrorOccurred(getLastConnectionError());
         m_errorAfterActiveState = false;
         break;
@@ -126,7 +140,11 @@ void ConnectionUiController::onConnectionStateChanged(Vpn::ConnectionState state
     case Vpn::ConnectionState::Unknown: {
         m_isConnectionInProgress = false;
         m_connectionStateText = tr("Connect");
+#ifdef AMNEZIA_DESKTOP
+        m_errorAfterActiveState = wasActive || errorFollowsDrop;
+#else
         m_errorAfterActiveState = wasActive;
+#endif
         emit connectionErrorOccurred(getLastConnectionError());
         m_errorAfterActiveState = false;
         break;
