@@ -570,9 +570,14 @@ void VpnConnection::createProtocolConnections()
     connect(m_vpnProtocol.data(), SIGNAL(bytesChanged(quint64, quint64)), this, SLOT(onBytesChanged(quint64, quint64)));
 
 #ifdef AMNEZIA_DESKTOP
+    // Сигналы службы «сменилась сеть» и «пробуждение» идут от одного и того же объекта связи со службой на всё время
+    // работы приложения, а эта функция зовётся при каждом новом подключении. Раньше подписка каждый раз добавлялась
+    // заново и не снималась: после N подключений одно пробуждение вызывало reconnectToVpn N раз подряд. Первый вызов
+    // отрабатывал, остальные отбрасывались, но с каждым подключением их становилось больше. Теперь связь одна.
     IpcClient::withInterface([this](QSharedPointer<IpcInterfaceReplica> rep) {
-        connect(rep.data(), &IpcInterfaceReplica::networkChanged, this, &VpnConnection::reconnectToVpn, Qt::QueuedConnection);
-        connect(rep.data(), &IpcInterfaceReplica::wakeup, this, &VpnConnection::reconnectToVpn, Qt::QueuedConnection);
+        const auto queuedOnce = static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::UniqueConnection);
+        connect(rep.data(), &IpcInterfaceReplica::networkChanged, this, &VpnConnection::reconnectToVpn, queuedOnce);
+        connect(rep.data(), &IpcInterfaceReplica::wakeup, this, &VpnConnection::reconnectToVpn, queuedOnce);
     });
 #endif
 }
