@@ -390,6 +390,12 @@ void CoreController::initControllers()
                 || m_nvoApiController->lastConnectServerId() < 0) {
             return;   // человек уже отключается либо вышел из аккаунта, либо уходить некуда (см. условие взвода)
         }
+        if (m_nvoApiController->lastProtocol() != QStringLiteral("amneziawg") || m_nvoApiController->stealthMode() != 1) {
+            // Пока шёл срок, режим маскировки сменили в настройках (состояние подключения от этого не меняется, и срок
+            // сам не снимается). Уходить нельзя: запасной протокол в таком режиме не запрашивается, туннель был бы
+            // снят без замены и без сообщения. Остаёмся ждать рукопожатие, как при этом режиме и положено.
+            return;
+        }
         qInfo() << "Переподключение AmneziaWG: рукопожатие не пришло за отведённый срок — уходим на запасной протокол";
         m_awgTunnelWasUp = false;
         m_nvoApiController->reportTunnelDead(QStringLiteral("awg_rehandshake_timeout"));   // рабочий туннель не вернулся
