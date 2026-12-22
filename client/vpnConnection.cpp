@@ -905,8 +905,16 @@ void VpnConnection::setConnectionState(Vpn::ConnectionState state) {
     onConnectionStateChanged(state);
 #endif
 
+#ifdef AMNEZIA_DESKTOP
+    // «Отключено» во время переподключения — это остановка туннеля самим переподключением; окну оно не нужно,
+    // следом придёт «подключено». Но только пока есть что переподключать: если протокола уже нет, «отключено»
+    // настоящее, и без него состояние осталось бы «переподключение» навсегда.
+    if (state == Vpn::Disconnected && m_connectionState == Vpn::Reconnecting && !m_vpnProtocol.isNull())
+        return;
+#else
     if (state == Vpn::Disconnected && m_connectionState == Vpn::Reconnecting)
         return;
+#endif
 
     m_connectionState = state;
     emit connectionStateChanged(state);
