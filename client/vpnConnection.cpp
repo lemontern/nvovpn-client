@@ -885,6 +885,21 @@ void VpnConnection::setConnectionState(Vpn::ConnectionState state) {
         if (supersededByQueuedOperation()) {
             return;
         }
+        // За время обработки сам протокол мог уйти из состояния «подключено»: например, сообщить об ошибке (упал
+        // tun2socks) — его «ошибка» применена во вложенном цикле раньше. «Подключено» поверх неё объявлять нельзя:
+        // экран показывал бы защиту при неработающем туннеле. Применяем «подключено», только если протокол в нём
+        // и остался.
+        if (!protocolNow->isConnected()) {
+            // Отдельный случай — переподключение: «отключено» от протокола, пришедшее во время этой обработки,
+            // отброшено условием ниже (оно принимает его за остановку туннеля самим переподключением). Раз
+            // «подключено» тоже не объявляется, применяем то «отключено» здесь, иначе состояние осталось бы
+            // «переподключение» навсегда. Уборка по нему (сброс DNS, маршруты) уже сделана его обработкой.
+            if (protocolNow->isDisconnected() && m_connectionState == Vpn::ConnectionState::Reconnecting) {
+                m_connectionState = Vpn::ConnectionState::Disconnected;
+                emit connectionStateChanged(Vpn::ConnectionState::Disconnected);
+            }
+            return;
+        }
     }
 #else
     onConnectionStateChanged(state);
