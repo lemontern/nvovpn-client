@@ -487,8 +487,18 @@ void VpnConnection::connectToVpn(const QString &serverId, DockerContainer contai
 
 #ifdef AMNEZIA_DESKTOP
     if (m_vpnProtocol) {
-        disconnect(m_vpnProtocol.data(), &VpnProtocol::protocolError, this, &VpnConnection::vpnProtocolError);
+        // Прежний объект протокола остаётся после неудачной попытки (по нему окно читает код ошибки) и при
+        // подключении поверх действующего туннеля. Раньше от него отсоединялся только сигнал ошибки, и его stop()
+        // объявлял «отключено» уже после объявленного «подключение»: окно видело «подключение → отключено →
+        // подключено», а оркестратор мог принять это «отключено» за провал новой попытки и уйти на запасной путь.
+        // Теперь прежний протокол отсоединяется от слоя целиком. Уборку, которую делала обработка его «отключено»
+        // (сброс DNS, очистка сохранённых маршрутов), выполняем сами — в том же месте и при том же условии.
+        const bool oldTunnelWasDown = m_vpnProtocol->isDisconnected();
+        disconnect(m_vpnProtocol.data(), nullptr, this, nullptr);
         m_vpnProtocol->stop();
+        if (!oldTunnelWasDown) {
+            onConnectionStateChanged(Vpn::ConnectionState::Disconnected);
+        }
         m_vpnProtocol.reset();
     }
     appendKillSwitchConfig();
