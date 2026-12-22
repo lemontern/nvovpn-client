@@ -38,6 +38,15 @@
 
 using namespace ProtocolUtils;
 
+#ifdef AMNEZIA_DESKTOP
+namespace {
+    // Дольше этого туннель, остановленный на время проверки связи, остановленным не остаётся: если его за это время
+    // не запустили, не сняли и не заменили, слой запускает его сам. Проверка занимает секунды; это страховка на
+    // случай, когда тот, кто просил остановку, о ней забыл (его шаг отменили, а операции слоя за этим не последовало).
+    constexpr int kSuspendedTunnelMaxMs = 30000;
+}
+
+#endif
 VpnConnection::VpnConnection(SecureServersRepository* serversRepository, SecureAppSettingsRepository* appSettingsRepository, QObject *parent)
     : QObject(parent), m_serversRepository(serversRepository), m_appSettingsRepository(appSettingsRepository), m_checkTimer(this)
 {
@@ -474,6 +483,7 @@ void VpnConnection::connectToVpn(const QString &serverId, DockerContainer contai
         }
     }
     const OperationScope operationScope(this);
+    m_tunnelSuspended = false;   // прежним туннелем распоряжается новое подключение
 #endif
 
     m_startError = ErrorCode::NoError;   // новая попытка: ошибка запуска прошлой к ней не относится
@@ -783,6 +793,77 @@ void VpnConnection::reconnectToVpn() {
     }
 }
 
+#ifdef AMNEZIA_DESKTOP
+// 22.12.2026, срок рукопожатия AmneziaWG при переподключении (см. vpnConnection.h). В очередь эти две операции не
+// встают: остановка нужна «сейчас либо никак» — если слой занят, значит туннелем уже распоряжается отключение, новое
+// подключение либо обработка состояния, и вызывающий получает «нет». На время своей работы обе отмечают слой занятым,
+// так что операции, пришедшие в ожидание службы, встают в очередь, как при обычном переподключении.
+void VpnConnection::suspendReconnectingTunnel()
+{
+    if (m_vpnProtocol.isNull() || m_connectionState != Vpn::ConnectionState::Reconnecting || m_tunnelSuspended
+            || m_operationDepth > 0 || !m_operationQueue.isEmpty() || VpnProtocol::stopsOnStack() > 0) {
+        emit tunnelSuspendFinished(false);
+        return;
+    }
+    const OperationScope operationScope(this);
+    const QWeakPointer<VpnProtocol> protocolAtEntry = m_vpnProtocol;
+    qInfo() << "VpnConnection: the reconnecting tunnel is stopped for a connectivity check, the protocol object is kept";
+    // Протокол сообщит «отключено»; в «переподключении» слой окну его не передаёт (см. setConnectionState()) —
+    // состояние слоя не меняется.
+    m_vpnProtocol->stop();
+    // Остановка ждёт службу: за это время могли нажать «Отключить» или начать новое подключение (стоят в очереди
+    // и выполнятся следом) — тогда туннель уже не наш.
+    if (m_vpnProtocol.isNull() || protocolAtEntry.toStrongRef() != m_vpnProtocol
+            || m_connectionState != Vpn::ConnectionState::Reconnecting || supersededByQueuedOperation()) {
+        emit tunnelSuspendFinished(false);
+        return;
+    }
+    m_tunnelSuspended = true;
+    const quint64 suspendNumber = ++m_suspendCount;
+    QTimer::singleShot(kSuspendedTunnelMaxMs, this, [this, suspendNumber]() {
+        if (m_tunnelSuspended && suspendNumber == m_suspendCount) {
+            qWarning() << "VpnConnection: the tunnel stopped for the connectivity check was left stopped, starting it again";
+            resumeReconnectingTunnel();
+        }
+    });
+    emit tunnelSuspendFinished(true);
+}
+
+void VpnConnection::resumeReconnectingTunnel()
+{
+    if (!m_tunnelSuspended || m_vpnProtocol.isNull() || m_connectionState != Vpn::ConnectionState::Reconnecting) {
+        // Туннелем уже распорядились: его сняли, заменили новым подключением либо слой ушёл из «переподключения».
+        m_tunnelSuspended = false;
+        emit tunnelResumeFinished(false);
+        return;
+    }
+    if (m_operationDepth > 0 || !m_operationQueue.isEmpty() || VpnProtocol::stopsOnStack() > 0) {
+        // Слой занят. Отключение или новое подключение снимут отметку остановки, и повтор кончится ответом «нет»;
+        // обработка состояния просто закончится, и туннель запустится. Оставить туннель остановленным нельзя.
+        QTimer::singleShot(100, this, &VpnConnection::resumeReconnectingTunnel);
+        return;
+    }
+    const OperationScope operationScope(this);
+    const QWeakPointer<VpnProtocol> protocolAtEntry = m_vpnProtocol;
+    m_tunnelSuspended = false;
+    m_startError = ErrorCode::NoError;
+    qInfo() << "VpnConnection: the tunnel stopped for the connectivity check is started again";
+    if (ErrorCode err = m_vpnProtocol->start(); err != ErrorCode::NoError) {
+        if (m_vpnProtocol.isNull() || protocolAtEntry.toStrongRef() != m_vpnProtocol || supersededByQueuedOperation()) {
+            emit tunnelResumeFinished(false);   // ошибка запуска уже никому не нужна: туннелем распоряжается другая операция
+            return;
+        }
+        // Как при неудачном переподключении: ошибка запуска объявляется состоянием и сигналом.
+        m_startError = err;
+        setConnectionState(Vpn::ConnectionState::Error);
+        emit vpnProtocolError(err);
+        emit tunnelResumeFinished(false);
+        return;
+    }
+    emit tunnelResumeFinished(true);
+}
+
+#endif
 void VpnConnection::disconnectFromVpn()
 {
 #ifdef AMNEZIA_DESKTOP
@@ -796,6 +877,7 @@ void VpnConnection::disconnectFromVpn()
     const OperationScope operationScope(this);
     m_disconnectRunning = true;
     const auto disconnectFinished = qScopeGuard([this]() { m_disconnectRunning = false; });
+    m_tunnelSuspended = false;   // остановленный на время проверки туннель снимается совсем
 #endif
 
 #if defined(Q_OS_IOS) || defined(MACOS_NE)
@@ -876,6 +958,12 @@ void VpnConnection::setConnectionState(Vpn::ConnectionState state) {
     if (state == Vpn::ConnectionState::Connected && m_disconnectRunning) {
         return;
     }
+    // То же, когда туннель остановлен на время проверки связи (suspendReconnectingTunnel()): служба туннеля могла
+    // отправить «рукопожатие есть» за миг до того, как разобрала остановку. Туннеля уже нет — «подключено» объявлять
+    // нельзя; следом служба пришлёт «отключено», и слой останется в «переподключении».
+    if (state == Vpn::ConnectionState::Connected && m_tunnelSuspended) {
+        return;
+    }
     const QWeakPointer<VpnProtocol> protocolAtEntry = m_vpnProtocol;
     onConnectionStateChanged(state);
     // «Ошибка» попытки, за которой в очереди уже стоит «отключить» или новое «подключить», окну не нужна так же,
@@ -925,6 +1013,11 @@ void VpnConnection::setConnectionState(Vpn::ConnectionState state) {
         return;
 #endif
 
+#ifdef AMNEZIA_DESKTOP
+    if (state != Vpn::ConnectionState::Reconnecting) {
+        m_tunnelSuspended = false;   // слой ушёл из «переподключения»: остановка на время проверки больше не в силе
+    }
+#endif
     m_connectionState = state;
     emit connectionStateChanged(state);
 }

@@ -123,6 +123,11 @@ public slots:
     void probeTunnel(int attemptsLeft = 2, bool forSentinel = false);
     // 12.12.2026, сторож живости. Туннель снят: есть ли у устройства связь обычной сетью → сигнал directProbeFinished.
     void probeDirect();
+#ifdef AMNEZIA_DESKTOP
+    // 22.12.2026, срок рукопожатия AmneziaWG при переподключении. Туннель снят: отвечает ли напрямую хотя бы одна
+    // наша база (/ping, HTTP 2xx) → сигнал apiDirectProbeFinished. Ответившая база становится текущей.
+    void probeApiDirect();
+#endif
     // Поднять тот же путь заново (без запроса к серверу, через configReady). afterDeath — связь у устройства есть,
     // а путь молчал: для сервера это переход «с пути на него же», его итог (switch, ok) уйдёт после пробы.
     // false — связи не было: туннель просто возвращается на место, событий нет.
@@ -184,6 +189,9 @@ signals:
     void tunnelProbeFinished(bool alive);       // проба туннеля: false = «Подключено», но данные не идут (мёртвый туннель)
     void sessionProbeFinished(bool alive);      // 12.12.2026: то же для пробы сторожа посреди сессии (probeTunnel(…, true))
     void directProbeFinished(bool online);      // 12.12.2026: проверка обычной сетью при снятом туннеле (probeDirect)
+#ifdef AMNEZIA_DESKTOP
+    void apiDirectProbeFinished(bool apiReachable);   // 22.12.2026: итог probeApiDirect()
+#endif
     void connectGenerationChanged();            // 21.12.2026: начата новая попытка либо текущая отменена (см. connectGeneration)
 
     // Промокод (/promo/redeem): granted → успех; иначе показываем готовый message бэкенда

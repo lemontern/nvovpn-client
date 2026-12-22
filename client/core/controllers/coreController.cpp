@@ -377,30 +377,8 @@ void CoreController::initControllers()
 #ifdef AMNEZIA_DESKTOP
     // 22.12.2026: срок на рукопожатие AmneziaWG при переподключении. Сторож выше взводится только при новом
     // подключении через сервер; переподключение после сна или смены сети слой подключения делает сам, и без срока
-    // «Переподключение…» висело бы вечно, если рукопожатие так и не пришло. Срок идёт только при наличии сети
-    // (см. reconnectHandshakeWatch.h); когда он выходит — тот же уход на запасной протокол, что и у сторожа.
-    m_reconnectWatch = new ReconnectHandshakeWatch(this);
-    connect(m_reconnectWatch, &ReconnectHandshakeWatch::networkCheckWanted, this,
-            [this]() { m_reconnectWatch->networkAnswer(deviceHasNetworkBesidesAwgTunnel(m_awgTunnelIp)); });
-    connect(m_reconnectWatch, &ReconnectHandshakeWatch::expired, this, [this]() {
-        if (!m_connectionUiController->isReconnecting() || m_stealthFallbackPending || m_nvoApiController->serviceSwitching()) {
-            return;   // за время проверки сети состояние сменилось либо уход уже идёт
-        }
-        if (m_connectionUiController->userInitiatedClosePending() || !m_nvoApiController->isAuthenticated()
-                || m_nvoApiController->lastConnectServerId() < 0) {
-            return;   // человек уже отключается либо вышел из аккаунта, либо уходить некуда (см. условие взвода)
-        }
-        if (m_nvoApiController->lastProtocol() != QStringLiteral("amneziawg") || m_nvoApiController->stealthMode() != 1) {
-            // Пока шёл срок, режим маскировки сменили в настройках (состояние подключения от этого не меняется, и срок
-            // сам не снимается). Уходить нельзя: запасной протокол в таком режиме не запрашивается, туннель был бы
-            // снят без замены и без сообщения. Остаёмся ждать рукопожатие, как при этом режиме и положено.
-            return;
-        }
-        qInfo() << "Переподключение AmneziaWG: рукопожатие не пришло за отведённый срок — уходим на запасной протокол";
-        m_awgTunnelWasUp = false;
-        m_nvoApiController->reportTunnelDead(QStringLiteral("awg_rehandshake_timeout"));   // рабочий туннель не вернулся
-        startStealthFallback();
-    });
+    // оно ждало бы вечно, если рукопожатие так и не пришло. Автомат и его описание — ReconnectHandshakeWatch.
+    initReconnectWatch();
 #endif
     // Успех — снимаем watchdog. Явный сбой AWG (Error/Disconnected) ДО таймаута — не ждём 5с,
     // фолбечим на VLESS сразу. Watchdog активен только на awg-попытке в stealthMode=1, поэтому
@@ -410,19 +388,8 @@ void CoreController::initControllers()
         // туннель. Сообщаем при любой смене состояния, до всех ранних выходов ниже.
         m_nvoApiController->noteTunnelState(m_connectionUiController->isConnected());
 #ifdef AMNEZIA_DESKTOP
-        // Срок на рукопожатие при переподключении: идёт, пока слой сам переподнимает туннель AmneziaWG в режиме
-        // «авто»; любое другое состояние его снимает. Повторный взвод отсчёт не сбрасывает.
-        // Только если уйти на запасной протокол есть куда: туннель этого запуска поднят через сервер (известен
-        // сервер последнего запроса) и вход выполнен. Туннель, поднятый из трея или автозапуском по сохранённой
-        // конфигурации, без запроса к серверу, остаётся без срока, как раньше: снять его и не поднять ничего взамен
-        // было бы хуже, чем ждать.
-        if (m_connectionUiController->isReconnecting() && !m_stealthFallbackPending && !m_nvoApiController->serviceSwitching()
-                && m_nvoApiController->lastConnectServerId() >= 0 && m_nvoApiController->isAuthenticated()
-                && m_nvoApiController->lastProtocol() == QStringLiteral("amneziawg") && m_nvoApiController->stealthMode() == 1) {
-            m_reconnectWatch->start();
-        } else {
-            m_reconnectWatch->stop();
-        }
+        // Срок на рукопожатие при переподключении AmneziaWG: автомат узнаёт о каждой смене состояния слоя.
+        feedReconnectWatch();
 #endif
         // Мы сами рвём туннель перед фолбеком — приходящие от разрыва состояния игнорируем,
         // запрос за VLESS уйдёт по таймеру из startStealthFallback(), когда вернётся маршрут.
@@ -521,7 +488,17 @@ void CoreController::initControllers()
         m_pathErrorClock.invalidate();
         m_sessionSentinel->disarm();
 #ifdef AMNEZIA_DESKTOP
-        m_reconnectWatch->stop();   // человек отключается либо начата новая попытка: срок рукопожатия к ней не относится
+        // Человек отключается либо начата новая попытка: срок рукопожатия и его шаг проверки к ней не относятся.
+        const bool checkWasRunning = m_reconnectWatch->checking();
+        m_reconnectWatch->cancel();
+        if (checkWasRunning) {
+            // Туннель в этот миг мог быть остановлен шагом проверки. Если поколение сменило действие человека, туннелем
+            // распорядится его операция слоя (отключение, новое подключение). Но поколение меняют и истёкшая сессия, и
+            // новая попытка, запрос которой может не пройти, — тогда операции слоя не будет, и туннель остался бы
+            // остановленным. Чуть погодя, если слой всё ещё в «переподключении», просим запустить туннель снова
+            // (не остановлен — слой ответит «нет»).
+            resumeTunnelAfterCancelledCheck(0);
+        }
 #endif
     });
 
@@ -822,6 +799,155 @@ void CoreController::startDirectProbeWhenDown(int waitedMs)
     m_nvoApiController->probeDirect();
 }
 
+#ifdef AMNEZIA_DESKTOP
+// ---- Срок на рукопожатие AmneziaWG при переподключении (22.12.2026). Автомат и его описание — ReconnectHandshakeWatch. ----
+
+// Условия срока. Туннель — AmneziaWG, и уйти с него есть куда и можно:
+//  - маскировка не выключена (при «выкл» запасной протокол не запрашивается вовсе);
+//  - туннель этого запуска поднят через сервер (известен сервер последнего запроса) и вход выполнен. Туннель,
+//    поднятый из трея или автозапуском по сохранённой конфигурации, остаётся без срока, как раньше;
+//  - строгий KillSwitch выключен: при нём служба и при остановленном туннеле не выпускает наружу никого, кроме себя,
+//    и приложение до сервера не достучится — ни проверить связь, ни запросить запасной протокол;
+//  - человек не отключается, и туннель не снимает другой переход оркестратора.
+bool CoreController::awgRehandshakeEligible() const
+{
+    return !m_stealthFallbackPending && !m_nvoApiController->serviceSwitching()
+            && m_nvoApiController->lastProtocol() == QStringLiteral("amneziawg")
+            && m_nvoApiController->stealthMode() != 0
+            && m_nvoApiController->lastConnectServerId() >= 0 && m_nvoApiController->isAuthenticated()
+            && !m_connectionUiController->userInitiatedClosePending()
+            && !m_settingsController->isStrictKillSwitchEnabled();
+}
+
+void CoreController::feedReconnectWatch()
+{
+    m_reconnectWatch->layerChanged(m_connectionUiController->isReconnecting(), awgRehandshakeEligible());
+}
+
+// Шаг проверки отменён сменой поколения попытки (см. обработчик connectGenerationChanged). Через полторы секунды,
+// если слой всё ещё в «переподключении», просим запустить туннель снова. Пока идёт запрос к серверу (новая попытка
+// ждёт конфигурацию), не запускаем: запрос шёл бы в запущенный туннель без рукопожатия и не вернулся бы — ждём его
+// исхода. Ответ с конфигурацией заменит туннель новым подключением, и тогда слой будет уже не в «переподключении».
+void CoreController::resumeTunnelAfterCancelledCheck(int waitedMs)
+{
+    constexpr int settleMs = 1500;
+    constexpr int maxWaitMs = 21000;   // дольше не ждём: слой и сам не держит туннель остановленным дольше 30 с
+    QTimer::singleShot(settleMs, this, [this, waitedMs]() {
+        if (!m_connectionUiController->isReconnecting() || m_reconnectWatch->checking()) {
+            return;   // туннелем распорядилась операция слоя либо идёт уже новый шаг проверки
+        }
+        if (m_nvoApiController->isBusy() && waitedMs + settleMs < maxWaitMs) {
+            resumeTunnelAfterCancelledCheck(waitedMs + settleMs);
+            return;
+        }
+        QMetaObject::invokeMethod(m_vpnConnection.get(), &VpnConnection::resumeReconnectingTunnel, Qt::QueuedConnection);
+    });
+}
+
+void CoreController::initReconnectWatch()
+{
+    m_reconnectWatch = new ReconnectHandshakeWatch(this);
+
+    connect(m_reconnectWatch, &ReconnectHandshakeWatch::networkCheckWanted, this,
+            [this]() { m_reconnectWatch->networkAnswer(deviceHasNetworkBesidesAwgTunnel(m_awgTunnelIp)); });
+
+    // Режим маскировки меняют в настройках, вход и выход из аккаунта тоже не меняют состояние подключения —
+    // условия сверяем сразу.
+    connect(m_nvoApiController, &NvoApiController::stealthModeChanged, this, [this]() { feedReconnectWatch(); });
+    connect(m_nvoApiController, &NvoApiController::authenticationChanged, this, [this]() { feedReconnectWatch(); });
+
+    // Шаг 1. Срок вышел при наличии сети. Режут ли UDP либо связи с сервером нет вовсе, при поднятом туннеле не
+    // узнать: фильтры службы выпускают мимо него только саму службу. Останавливаем туннель, чтобы проверить. Слой
+    // при этом остаётся в «переподключении» и держит тот же объект протокола: окно и трей ничего не замечают, а
+    // адрес сервера, уже определённый по имени, не теряется (без связи его было бы не определить заново).
+    connect(m_reconnectWatch, &ReconnectHandshakeWatch::suspendWanted, this, [this]() {
+        if (!m_connectionUiController->isReconnecting() || !awgRehandshakeEligible()) {
+            m_reconnectWatch->cancel();   // состояние сменилось либо условия больше не выполняются: туннель не трогаем
+            return;
+        }
+        qInfo() << "Срок рукопожатия AmneziaWG вышел (ступень" << m_reconnectWatch->step() + 1 << "," << m_reconnectWatch->stepMs() / 1000
+                << "с): останавливаем туннель и проверяем связь с сервером";
+        QMetaObject::invokeMethod(m_vpnConnection.get(), &VpnConnection::suspendReconnectingTunnel, Qt::QueuedConnection);
+    });
+    connect(m_vpnConnection.get(), &VpnConnection::tunnelSuspendFinished, this, [this](bool suspended) {
+        if (suspended && m_reconnectWatch->state() != ReconnectHandshakeWatch::State::Suspending) {
+            // Слой остановил туннель, а этого ответа уже никто не ждёт: шаг отменён либо начался другой эпизод
+            // (просьба дошла до слоя позже). Держать туннель остановленным некому — просим запустить его снова.
+            qInfo() << "Срок рукопожатия AmneziaWG: остановка туннеля уже не нужна — запускаем его снова";
+            QMetaObject::invokeMethod(m_vpnConnection.get(), &VpnConnection::resumeReconnectingTunnel, Qt::QueuedConnection);
+            return;
+        }
+        m_reconnectWatch->suspended(suspended);
+    });
+
+    // Шаг 2. Туннель остановлен, маршрут вернулся: отвечает ли напрямую хотя бы одна наша база.
+    connect(m_reconnectWatch, &ReconnectHandshakeWatch::probeWanted, this, [this]() { m_nvoApiController->probeApiDirect(); });
+    connect(m_nvoApiController, &NvoApiController::apiDirectProbeFinished, this, [this](bool apiReachable) {
+        if (m_reconnectWatch->state() == ReconnectHandshakeWatch::State::Probing) {
+            qInfo() << "Срок рукопожатия AmneziaWG: проверка связи —"
+                    << (apiReachable ? "база ответила" : "ни одна база не ответила");
+        }
+        m_reconnectWatch->probeAnswer(apiReachable);
+    });
+
+    // Шаг 3а. База ответила: запрос за запасным протоколом пройдёт — уходим. Маршрут уже на обычной сети (туннель
+    // остановлен до проверки), поэтому запрос уходит сразу, без паузы, которую держит обычный уход.
+    connect(m_reconnectWatch, &ReconnectHandshakeWatch::fallbackWanted, this, [this]() {
+        if (!m_connectionUiController->isReconnecting()) {
+            return;   // слой уже не в «переподключении»: туннелем распоряжается другая операция
+        }
+        if (!awgRehandshakeEligible()) {
+            // За секунды проверки условия изменились (маскировку выключили, вышли из аккаунта): запасной протокол
+            // запросить нельзя. Оставить туннель остановленным тоже нельзя — запускаем его снова.
+            qInfo() << "Срок рукопожатия AmneziaWG: условия ухода больше не выполняются — запускаем тот же туннель снова";
+            QMetaObject::invokeMethod(m_vpnConnection.get(), &VpnConnection::resumeReconnectingTunnel, Qt::QueuedConnection);
+            return;
+        }
+        qInfo() << "Срок рукопожатия AmneziaWG: уходим на запасной протокол";
+        m_awgTunnelWasUp = false;            // туннель снимаем сами: обрывом рабочего туннеля это считать нельзя
+        m_nvoApiController->reportTunnelDead(QStringLiteral("awg_rehandshake_timeout"));   // рабочий туннель не вернулся
+        m_connectionUiController->closeConnection();          // остановленный туннель снимается совсем
+        m_nvoApiController->connectViaStealthFallback();      // «занято» выставляется сразу: экран остаётся «в процессе»
+    });
+
+    // Шаг 3б. Ни одна база не ответила: уходить некуда. Запускаем тот же туннель снова — он ждёт рукопожатие дальше,
+    // под фильтрами, как до появления срока; автомат продолжит со следующей ступени. Ни окна ошибки, ни отметки о
+    // провале AmneziaWG, ни событий: туннель не виноват, и для учёта это тот же туннель той же попытки.
+    connect(m_reconnectWatch, &ReconnectHandshakeWatch::resumeWanted, this, [this]() {
+        qInfo() << "Срок рукопожатия AmneziaWG: запускаем тот же туннель снова и ждём рукопожатие";
+        QMetaObject::invokeMethod(m_vpnConnection.get(), &VpnConnection::resumeReconnectingTunnel, Qt::QueuedConnection);
+    });
+    connect(m_vpnConnection.get(), &VpnConnection::tunnelResumeFinished, this, [this](bool resumed) {
+        const ReconnectHandshakeWatch::State state = m_reconnectWatch->state();
+        if (resumed && (state == ReconnectHandshakeWatch::State::Suspending || state == ReconnectHandshakeWatch::State::Settling
+                        || state == ReconnectHandshakeWatch::State::Probing)) {
+            // Туннель запущен не по слову автомата посреди его шага проверки: это страховка слоя (шаг затянулся —
+            // например, устройство уснуло) либо запоздавшая просьба после отмены прежнего шага. Шаг потерял смысл:
+            // проверять связь при поднятом туннеле нельзя, проба всегда дала бы «не ответила». Начинаем срок заново.
+            qInfo() << "Срок рукопожатия AmneziaWG: туннель запущен помимо шага проверки — срок начинается заново";
+            m_reconnectWatch->cancel();
+        } else {
+            m_reconnectWatch->resumed(resumed);
+        }
+        if (!m_reconnectWatch->active()) {
+            // Автомат выключен. Если слой по-прежнему переподключает туннель (он запущен и ждёт рукопожатие; на
+            // ответ «нет» это значит, что туннель и не был остановлен) и условия срока выполняются, срок идёт заново.
+            feedReconnectWatch();
+        }
+    });
+
+    // Слой так и не ответил на просьбу запустить туннель. Молча оставить человека без туннеля нельзя: снимаем
+    // подключение и сообщаем.
+    connect(m_reconnectWatch, &ReconnectHandshakeWatch::resumeFailed, this, [this]() {
+        qWarning() << "Срок рукопожатия AmneziaWG: слой не подтвердил запуск туннеля";
+        m_awgTunnelWasUp = false;   // сообщаем сами, ниже: ветка «рабочий туннель оборвался» второй раз не нужна
+        m_connectionUiController->closeConnection();
+        // Общее окно ошибки, а не сигнал главной страницы: его видно с любой страницы приложения.
+        emit m_pageController->showErrorMessage(NvoApiController::tr("Не удалось подключиться, попробуйте позже"));
+    });
+}
+
+#endif
 // Фолбек AWG→VLESS, когда туннель ПОДНЯЛСЯ, но handshake не пришёл (DPI режет UDP).
 // Порядок важен: к этому моменту система уже увела дефолтный маршрут в мёртвый awg-туннель,
 // поэтому запрос за VLESS-конфигом ушёл бы в чёрную дыру (проверено дампом: POST ретрансмитился

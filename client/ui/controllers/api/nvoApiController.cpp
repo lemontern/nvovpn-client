@@ -995,6 +995,90 @@ void NvoApiController::probeDirect()
     }
 }
 
+#ifdef AMNEZIA_DESKTOP
+// Проверка перед уходом с AmneziaWG по сроку рукопожатия (22.12.2026). Туннель уже снят оркестратором, маршрут
+// вернулся на обычную сеть. Уходить на запасной протокол есть смысл, только если до сервера можно достучаться:
+// запрос за ним идёт через базу API. Поэтому вердикт выносится по базам, а не по «есть ли интернет вообще»:
+// «ответила» — это HTTP 2xx на /ping без ошибки, тот же запрос и тот же признак, что при выборе базы
+// (probeApiBases). Отметка о прошлых отказах базы настоящим запросам (m_baseFailedMs) здесь в расчёт не берётся:
+// пока туннель ждал рукопожатие, запросы приложения уходили в него и не возвращались, и такие «отказы» есть у
+// всех баз подряд — по ним выходило бы, что уйти некуда, хотя базы отвечают.
+//
+// Все базы и нейтральный адрес спрашиваются одновременно. Первая ответившая база решает дело сразу и становится
+// текущей: запрос за запасным протоколом пойдёт на неё, без повторной пробы. Не ответила ни одна — вердикт
+// выносится, как только отказала последняя; ответа нейтрального адреса не ждём, на решение он не влияет и нужен
+// только журналу (связь есть, но базы закрыты — либо связи нет вовсе).
+void NvoApiController::probeApiDirect()
+{
+    m_probeNam->clearConnectionCache();   // соединения проб, открытые сквозь снятый туннель, мертвы; общий пул не трогаем
+    struct Round {
+        int basesPending = API_BASE_COUNT;
+        bool settled = false;
+        int neutral = 0;   // 0 — ответа пока нет, 1 — ответил, -1 — не ответил
+    };
+    const auto round = std::make_shared<Round>();
+    const int generation = m_connectGen;
+    const auto settle = [this, round, generation](int answeredBase) {
+        if (round->settled) {
+            return;
+        }
+        round->settled = true;
+        if (generation != m_connectGen) {
+            return;   // человек за это время отключился либо начал подключение сам: вердикт уже никому не нужен
+        }
+        if (answeredBase >= 0) {
+            if (answeredBase != m_apiBaseIdx) {
+                m_apiBaseIdx = answeredBase;
+                if (m_settings) {
+                    m_settings->setValue(QString::fromLatin1(API_BASE_URL_KEY), apiBase());
+                }
+            }
+            logger.info() << "direct API check: a base answered, using it:" << apiBase();
+        } else {
+            logger.info() << "direct API check: no base answered; neutral target:"
+                          << (round->neutral > 0 ? "answered" : (round->neutral < 0 ? "no answer" : "still pending"));
+        }
+        emit apiDirectProbeFinished(answeredBase >= 0);
+    };
+
+    for (int i = 0; i < API_BASE_COUNT; ++i) {
+        // Метка r=rehs — только у этой проверки: по ней сервер считает, как часто она случается; обычный выбор базы
+        // остаётся /ping?pick=1 без добавок.
+        QNetworkRequest req(QUrl(QString::fromLatin1(API_BASES[i]) + QStringLiteral("/ping?pick=1&r=rehs")));
+        req.setRawHeader(QByteArrayLiteral("User-Agent"), clientUserAgent());
+        req.setTransferTimeout(std::chrono::milliseconds(kDirectProbeTimeoutMs));
+        req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+        req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+        QNetworkReply *reply = m_probeNam->get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, round, settle, generation, i]() {
+            reply->deleteLater();
+            const int status = httpStatus(reply);
+            const bool answered = reply->error() == QNetworkReply::NoError && status >= 200 && status < 300;
+            --round->basesPending;
+            // Ответ, пришедший уже после подъёма туннеля, мог пройти сквозь него, а пришедший после смены поколения
+            // попытки (человек отключился либо начал новое подключение) относится к прежней обстановке: ни вердикту,
+            // ни сведениям о базах такой ответ не нужен — отметку «база жива» не ставим.
+            if (answered && !m_tunnelUp && generation == m_connectGen) {
+                m_baseAliveMs[i] = QDateTime::currentMSecsSinceEpoch();
+                settle(i);
+            }
+            if (round->basesPending <= 0) {
+                settle(-1);   // не ответила ни одна (если вердикт уже вынесен, вызов ничего не делает)
+            }
+        });
+    }
+    QNetworkRequest neutral { QUrl(QString::fromLatin1(kNeutralProbeUrl)) };   // без подписи приложения
+    neutral.setTransferTimeout(std::chrono::milliseconds(kDirectProbeTimeoutMs));
+    neutral.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    neutral.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    QNetworkReply *neutralReply = m_probeNam->get(neutral);
+    connect(neutralReply, &QNetworkReply::finished, this, [this, neutralReply, round]() {
+        neutralReply->deleteLater();
+        round->neutral = isConnectivityError(neutralReply) ? -1 : 1;
+    });
+}
+
+#endif
 bool NvoApiController::canReconnectSamePath() const
 {
 #if defined(Q_OS_ANDROID)

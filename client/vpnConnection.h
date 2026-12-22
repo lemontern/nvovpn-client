@@ -66,12 +66,28 @@ public slots:
 
     void setConnectionState(Vpn::ConnectionState state);
 
+#ifdef AMNEZIA_DESKTOP
+    // 22.12.2026, срок рукопожатия AmneziaWG при переподключении. Оркестратору нужно на несколько секунд убрать
+    // туннель, чтобы проверить связь с сервером обычной сетью, и затем вернуть его. Туннель останавливается, а слой
+    // остаётся в «переподключении»: объект протокола и его конфигурация с уже определённым адресом сервера
+    // сохраняются, окно и трей ничего не замечают. Только когда слой сам переподключает туннель и ничем не занят;
+    // иначе ответ «нет». Итог — tunnelSuspendFinished(): true, когда протокол сообщил, что туннель снят.
+    void suspendReconnectingTunnel();
+    // Запустить остановленный так туннель снова — тот же объект протокола, как при обычном переподключении.
+    // Итог — tunnelResumeFinished(): false, если туннелем уже распорядилась другая операция либо запуск не удался.
+    void resumeReconnectingTunnel();
+
+#endif
 signals:
     void bytesChanged(quint64 receivedBytes, quint64 sentBytes);
     void connectionStateChanged(Vpn::ConnectionState state);
     void vpnProtocolError(amnezia::ErrorCode error);
 
     void serviceIsNotReady();
+#ifdef AMNEZIA_DESKTOP
+    void tunnelSuspendFinished(bool suspended);
+    void tunnelResumeFinished(bool resumed);
+#endif
 
 protected slots:
     void onBytesChanged(quint64 receivedBytes, quint64 sentBytes);
@@ -136,6 +152,9 @@ private:
    bool m_disconnectRunning = false;      // на стеке — отключение: второе такое же, пришедшее следом, не нужно
    bool m_drainScheduled = false;
    bool m_dispatchingFromQueue = false;   // очередь вызывает операцию, чей черёд настал: в очередь её больше не ставить
+   // Туннель остановлен по просьбе оркестратора на время проверки связи (см. suspendReconnectingTunnel()).
+   bool m_tunnelSuspended = false;
+   quint64 m_suspendCount = 0;            // номер остановки: страховочный запуск относится только к своей
    // Слой свободен: ничего не выполняется и очередь пуста. Читается из потока окна при выходе из приложения.
    std::atomic<bool> m_operationsIdle { true };
 
