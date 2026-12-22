@@ -14,6 +14,28 @@
     #include "ikev2VpnProtocolWindows.h"
 #endif
 
+#ifdef AMNEZIA_DESKTOP
+namespace {
+// Протоколы живут в потоке слоя подключения; счётчик свой у каждого потока.
+thread_local int t_stopsOnStack = 0;
+}
+
+int VpnProtocol::stopsOnStack()
+{
+    return t_stopsOnStack;
+}
+
+VpnProtocol::StopOnStack::StopOnStack()
+{
+    ++t_stopsOnStack;
+}
+
+VpnProtocol::StopOnStack::~StopOnStack()
+{
+    --t_stopsOnStack;
+}
+#endif
+
 VpnProtocol::VpnProtocol(const QJsonObject &configuration, QObject *parent)
     : QObject(parent),
       m_connectionState(Vpn::ConnectionState::Unknown),

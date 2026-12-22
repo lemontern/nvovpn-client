@@ -344,7 +344,11 @@ bool VpnConnection::enqueueIfBusy(const QueuedOperation &operation)
     // Слой свободен, только если на стеке ничего нет и очередь пуста. При непустой очереди новая операция встаёт
     // в её конец, даже если в этот миг ничего не выполняется (следующая из очереди ещё ждёт своего события):
     // иначе команда, пришедшая позже, обогнала бы стоящие в очереди.
-    if (m_operationDepth == 0 && m_operationQueue.isEmpty()) {
+    // Подключение и переподключение ждут и тогда, когда на стеке стоит остановка туннеля, начатая самим протоколом
+    // (VLESS снимает туннель из обработчика процесса tun2socks и ждёт службу): слой в этот миг ничем не занят, но
+    // остаток той остановки снял бы новый туннель. Отключению такая остановка не мешает.
+    const bool tunnelStopOnStack = operation.kind != QueuedOperation::Kind::Disconnect && VpnProtocol::stopsOnStack() > 0;
+    if (m_operationDepth == 0 && m_operationQueue.isEmpty() && !tunnelStopOnStack) {
         return false;
     }
     if (operation.kind == QueuedOperation::Kind::Reconnect) {
@@ -407,6 +411,13 @@ void VpnConnection::runOperationQueue()
     }
     if (m_operationQueue.isEmpty()) {
         m_operationsIdle.store(true);
+        return;
+    }
+    if (m_operationQueue.first().kind != QueuedOperation::Kind::Disconnect && VpnProtocol::stopsOnStack() > 0) {
+        // Это событие пришло во вложенный цикл остановки туннеля, которую ведёт сам протокол (см. enqueueIfBusy()):
+        // подключение начнётся, когда она закончится. Конец такой остановки слою ничем не сообщается — проверяем сами.
+        m_drainScheduled = true;
+        QTimer::singleShot(15, this, [this]() { runOperationQueue(); });
         return;
     }
     // Одна операция за раз: когда она закончится, её OperationScope запустит следующую.

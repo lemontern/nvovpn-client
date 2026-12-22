@@ -72,6 +72,14 @@ public:
 
     static VpnProtocol* factory(amnezia::DockerContainer container, const QJsonObject &configuration);
 
+#ifdef AMNEZIA_DESKTOP
+    // Сколько остановок туннеля сейчас стоит на стеке этого потока: stop() протокола ждёт ответов службы во вложенном
+    // цикле событий, и в нём выполняются пришедшие события. Пока такая остановка на стеке, слой подключения не
+    // начинает новое подключение и переподключение: её остаток — в том числе у объекта, который за время ожидания
+    // уже удалён, — снял бы только что поднятый туннель.
+    static int stopsOnStack();
+#endif
+
 signals:
     void bytesChanged(quint64 receivedBytes, quint64 sentBytes);
     void connectionStateChanged(Vpn::ConnectionState state);
@@ -86,6 +94,18 @@ public slots:
     void setConnectionState(Vpn::ConnectionState state);
 
 protected:
+#ifdef AMNEZIA_DESKTOP
+    // Отмечает на время своей жизни, что на стеке потока стоит остановка туннеля (см. stopsOnStack()).
+    class StopOnStack
+    {
+    public:
+        StopOnStack();
+        ~StopOnStack();
+        StopOnStack(const StopOnStack &) = delete;
+        StopOnStack &operator=(const StopOnStack &) = delete;
+    };
+#endif
+
     void startTimeoutTimer();
     void stopTimeoutTimer();
 
