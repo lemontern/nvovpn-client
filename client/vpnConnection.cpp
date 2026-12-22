@@ -597,6 +597,16 @@ void VpnConnection::disconnectFromVpn()
 #endif
 
     m_vpnProtocol = nullptr;
+
+#ifdef AMNEZIA_DESKTOP
+    // 22.12.2026: «отключено» обычно объявляет сам протокол внутри stop(), и тогда здесь делать нечего. Но если
+    // протокол к этому мигу уже был в состоянии «отключено», сигнала он не даёт: так бывает, когда «Отключить»
+    // приходит во время переподключения (туннель уже снят и поднимается заново) либо вторым подряд. Состояние
+    // тогда оставалось «отключение» навсегда, хотя туннель снят и протокола нет. Объявляем «отключено» сами.
+    if (m_connectionState != Vpn::ConnectionState::Disconnected) {
+        setConnectionState(Vpn::ConnectionState::Disconnected);
+    }
+#endif
 }
 
 void VpnConnection::setConnectionState(Vpn::ConnectionState state) {
