@@ -275,6 +275,54 @@ DWORD GetAdaptersAddressesWrapper(const ULONG Family,
 }
 #endif
 
+#if defined(Q_OS_WIN) && defined(AMNEZIA_DESKTOP)
+bool NetworkUtilities::hasGatewayOutsideTunnel(const QString &tunnelName, const QHostAddress &tunnelAddress)
+{
+    PIP_ADAPTER_ADDRESSES pAdapterAddresses = nullptr;
+    if (GetAdaptersAddressesWrapper(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, NULL, pAdapterAddresses) != NO_ERROR) {
+        qDebug() << "hasGatewayOutsideTunnel: GetAdaptersAddresses failed";
+        return false;
+    }
+
+    bool found = false;
+    for (PIP_ADAPTER_ADDRESSES adapter = pAdapterAddresses; adapter && !found; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+            continue;
+        }
+        if (!tunnelName.isEmpty() && adapter->FriendlyName
+                && QString::fromWCharArray(adapter->FriendlyName).contains(tunnelName, Qt::CaseInsensitive)) {
+            continue;   // сам туннель
+        }
+        bool isTunnel = false;
+        if (!tunnelAddress.isNull()) {
+            for (PIP_ADAPTER_UNICAST_ADDRESS unicast = adapter->FirstUnicastAddress; unicast; unicast = unicast->Next) {
+                if (unicast->Address.lpSockaddr && unicast->Address.lpSockaddr->sa_family == AF_INET) {
+                    const sockaddr_in *sa = reinterpret_cast<const sockaddr_in *>(unicast->Address.lpSockaddr);
+                    if (QHostAddress(static_cast<quint32>(ntohl(sa->sin_addr.s_addr))) == tunnelAddress) {
+                        isTunnel = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (isTunnel) {
+            continue;
+        }
+        for (PIP_ADAPTER_GATEWAY_ADDRESS_LH gateway = adapter->FirstGatewayAddress; gateway; gateway = gateway->Next) {
+            if (gateway->Address.lpSockaddr && gateway->Address.lpSockaddr->sa_family == AF_INET) {
+                const sockaddr_in *sa = reinterpret_cast<const sockaddr_in *>(gateway->Address.lpSockaddr);
+                if (sa->sin_addr.s_addr != 0) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    free(pAdapterAddresses);
+    return found;
+}
+#endif
 QPair<QString, QNetworkInterface> NetworkUtilities::getGatewayAndIface(const QHostAddress &routeTarget)
 {
     Q_UNUSED(routeTarget) // используется только в ветке Windows

@@ -36,6 +36,10 @@ public:
     // 21.12.2026: верно только внутри обработчика connectionErrorOccurred: ошибка пришла сменой состояния туннеля,
     // который поднимался или работал (а не отказом ещё до подъёма и не повтором прежнего состояния).
     bool errorAfterActiveState() const { return m_errorAfterActiveState; }
+#ifdef AMNEZIA_DESKTOP
+    // 22.12.2026: слой подключения сам снимает и поднимает тот же туннель (после сна или смены сети).
+    bool isReconnecting() const { return m_state == Vpn::ConnectionState::Reconnecting; }
+#endif
 
 public slots:
     void toggleConnection();

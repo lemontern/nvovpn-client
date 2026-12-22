@@ -14,6 +14,9 @@
 #include "core/utils/constants/protocolConstants.h"
 #include "logger.h"
 #include "secureQSettings.h"
+#if defined(Q_OS_WIN) && defined(AMNEZIA_DESKTOP)
+    #include "core/utils/networkUtilities.h"   // есть ли сеть со шлюзом, кроме туннеля (срок рукопожатия AmneziaWG)
+#endif
 
 #if defined(Q_OS_ANDROID)
     #include "core/utils/installedAppsImageProvider.h"
@@ -87,6 +90,50 @@ namespace {
         return false;
     }
 
+#ifdef AMNEZIA_DESKTOP
+    // То же для туннеля AmneziaWG: есть ли у устройства сеть, кроме самого туннеля. Интерфейс туннеля узнаём по
+    // имени — служба создаёт его под постоянным именем («AmneziaVPN» на Windows, WireguardUtilsWindows::s_interfaceName();
+    // «amn0» на остальных, WG_INTERFACE) — и по адресу из ответа сервера, если он известен.
+    bool deviceHasNetworkBesidesAwgTunnel(const QString &tunnelIp)
+    {
+        const QHostAddress tunnelAddress(tunnelIp);
+#ifdef Q_OS_WIN
+        // На Windows «сетью» считается только адаптер со шлюзом. Виртуальные адаптеры гипервизоров (Hyper-V, WSL,
+        // VirtualBox, VMware) подняты всегда и имеют адрес: по ним сеть «была бы» и сразу после пробуждения, когда
+        // настоящей сети ещё нет, — срок вышел бы зря, а запрос к серверу за запасным протоколом не прошёл бы.
+        return NetworkUtilities::hasGatewayOutsideTunnel(QStringLiteral("AmneziaVPN"), tunnelAddress);
+#else
+        const QList<QNetworkInterface> interfaces = QNetworkInterface::allInterfaces();
+        for (const QNetworkInterface &iface : interfaces) {
+            const QNetworkInterface::InterfaceFlags flags = iface.flags();
+            if (!flags.testFlag(QNetworkInterface::IsUp) || !flags.testFlag(QNetworkInterface::IsRunning)
+                    || flags.testFlag(QNetworkInterface::IsLoopBack)) {
+                continue;
+            }
+            if (iface.humanReadableName().contains(QLatin1String("AmneziaVPN")) || iface.name() == QLatin1String("amn0")) {
+                continue;
+            }
+            bool isTunnel = false;
+            bool hasAddress = false;
+            const QList<QNetworkAddressEntry> entries = iface.addressEntries();
+            for (const QNetworkAddressEntry &entry : entries) {
+                const QHostAddress ip = entry.ip();
+                if (!tunnelAddress.isNull() && ip == tunnelAddress) {
+                    isTunnel = true;
+                    break;
+                }
+                if (!ip.isLoopback() && !ip.isLinkLocal()) {
+                    hasAddress = true;
+                }
+            }
+            if (!isTunnel && hasAddress) {
+                return true;
+            }
+        }
+        return false;
+#endif
+    }
+#endif
 }
 
 CoreController::CoreController(const QSharedPointer<VpnConnection> &vpnConnection, SecureQSettings* settings,
@@ -327,6 +374,28 @@ void CoreController::initControllers()
             startStealthFallback();
         }
     });
+#ifdef AMNEZIA_DESKTOP
+    // 22.12.2026: срок на рукопожатие AmneziaWG при переподключении. Сторож выше взводится только при новом
+    // подключении через сервер; переподключение после сна или смены сети слой подключения делает сам, и без срока
+    // «Переподключение…» висело бы вечно, если рукопожатие так и не пришло. Срок идёт только при наличии сети
+    // (см. reconnectHandshakeWatch.h); когда он выходит — тот же уход на запасной протокол, что и у сторожа.
+    m_reconnectWatch = new ReconnectHandshakeWatch(this);
+    connect(m_reconnectWatch, &ReconnectHandshakeWatch::networkCheckWanted, this,
+            [this]() { m_reconnectWatch->networkAnswer(deviceHasNetworkBesidesAwgTunnel(m_awgTunnelIp)); });
+    connect(m_reconnectWatch, &ReconnectHandshakeWatch::expired, this, [this]() {
+        if (!m_connectionUiController->isReconnecting() || m_stealthFallbackPending || m_nvoApiController->serviceSwitching()) {
+            return;   // за время проверки сети состояние сменилось либо уход уже идёт
+        }
+        if (m_connectionUiController->userInitiatedClosePending() || !m_nvoApiController->isAuthenticated()
+                || m_nvoApiController->lastConnectServerId() < 0) {
+            return;   // человек уже отключается либо вышел из аккаунта, либо уходить некуда (см. условие взвода)
+        }
+        qInfo() << "Переподключение AmneziaWG: рукопожатие не пришло за отведённый срок — уходим на запасной протокол";
+        m_awgTunnelWasUp = false;
+        m_nvoApiController->reportTunnelDead(QStringLiteral("awg_rehandshake_timeout"));   // рабочий туннель не вернулся
+        startStealthFallback();
+    });
+#endif
     // Успех — снимаем watchdog. Явный сбой AWG (Error/Disconnected) ДО таймаута — не ждём 5с,
     // фолбечим на VLESS сразу. Watchdog активен только на awg-попытке в stealthMode=1, поэтому
     // isActive() гарантирует, что это именно неудавшийся awg-коннект (не ручной дисконнект/дроп сессии).
@@ -334,6 +403,21 @@ void CoreController::initControllers()
         // 21.12.2026: базу API приложение выбирает только по прямой сети — контроллеру нужно знать, поднят ли
         // туннель. Сообщаем при любой смене состояния, до всех ранних выходов ниже.
         m_nvoApiController->noteTunnelState(m_connectionUiController->isConnected());
+#ifdef AMNEZIA_DESKTOP
+        // Срок на рукопожатие при переподключении: идёт, пока слой сам переподнимает туннель AmneziaWG в режиме
+        // «авто»; любое другое состояние его снимает. Повторный взвод отсчёт не сбрасывает.
+        // Только если уйти на запасной протокол есть куда: туннель этого запуска поднят через сервер (известен
+        // сервер последнего запроса) и вход выполнен. Туннель, поднятый из трея или автозапуском по сохранённой
+        // конфигурации, без запроса к серверу, остаётся без срока, как раньше: снять его и не поднять ничего взамен
+        // было бы хуже, чем ждать.
+        if (m_connectionUiController->isReconnecting() && !m_stealthFallbackPending && !m_nvoApiController->serviceSwitching()
+                && m_nvoApiController->lastConnectServerId() >= 0 && m_nvoApiController->isAuthenticated()
+                && m_nvoApiController->lastProtocol() == QStringLiteral("amneziawg") && m_nvoApiController->stealthMode() == 1) {
+            m_reconnectWatch->start();
+        } else {
+            m_reconnectWatch->stop();
+        }
+#endif
         // Мы сами рвём туннель перед фолбеком — приходящие от разрыва состояния игнорируем,
         // запрос за VLESS уйдёт по таймеру из startStealthFallback(), когда вернётся маршрут.
         if (m_stealthFallbackPending) {
@@ -430,10 +514,20 @@ void CoreController::initControllers()
         m_awgTunnelWasUp = false;   // прежний туннель к новой попытке не относится; обрывом его снятие считать нельзя
         m_pathErrorClock.invalidate();
         m_sessionSentinel->disarm();
+#ifdef AMNEZIA_DESKTOP
+        m_reconnectWatch->stop();   // человек отключается либо начата новая попытка: срок рукопожатия к ней не относится
+#endif
     });
 
     // NvoVPN connect-оркестрация: готовый awg .conf (или vless:// при фолбеке/Stealth) из POST /connect →
     // движок коннекта Amnezia. Держим ровно один сервер: удаляем прежние, импортируем свежий, подключаем.
+#ifdef AMNEZIA_DESKTOP
+    // Адрес туннеля AmneziaWG из ответа сервера: по нему проверка «есть ли сеть, кроме туннеля» узнаёт сам туннель.
+    connect(m_nvoApiController, &NvoApiController::configReady, this,
+            [this](const QString &, int, const QString &, const QString &, const QString &awgIp) {
+                m_awgTunnelIp = awgIp.section(QLatin1Char('/'), 0, 0).trimmed();
+            });
+#endif
     connect(m_nvoApiController, &NvoApiController::configReady, this,
             [this](const QString &config, int, const QString &, const QString &, const QString &) {
                 m_stealthWatchdog->stop();

@@ -23,6 +23,12 @@ public:
     static int AdapterIndexTo(const QHostAddress& dst);
     // NvoVPN: индекс интерфейса, через который система сейчас ходит до dst; -1, если подходящего маршрута нет.
     static int uplinkIndexTo(const QHostAddress &dst);
+#if defined(Q_OS_WIN) && defined(AMNEZIA_DESKTOP)
+    // NvoVPN (22.12.2026): есть ли у устройства поднятый адаптер со шлюзом, кроме туннеля (туннель узнаётся по части
+    // имени адаптера и по адресу, если он известен). Виртуальные адаптеры гипервизоров подняты всегда и адрес имеют,
+    // но шлюза у них нет — «сетью» они не считаются. Не удалось спросить систему — false.
+    static bool hasGatewayOutsideTunnel(const QString &tunnelName, const QHostAddress &tunnelAddress);
+#endif
 
     static QRegularExpression ipAddressRegExp();
     static QRegExp ipAddressWithSubnetRegExp();

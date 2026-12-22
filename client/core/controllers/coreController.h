@@ -16,6 +16,9 @@
 #include "ui/controllers/api/apiNewsUiController.h"
 #include "ui/controllers/api/nvoApiController.h"
 #include "ui/controllers/api/sessionSentinel.h"
+#ifdef AMNEZIA_DESKTOP
+#include "ui/controllers/api/reconnectHandshakeWatch.h"
+#endif
 #include "ui/controllers/appSplitTunnelingUiController.h"
 #include "ui/controllers/allowedDnsUiController.h"
 #include "ui/controllers/connectionUiController.h"
@@ -261,6 +264,11 @@ private:
 
     // 12.12.2026: сторож живости VLESS посреди сессии (Windows, macOS, Linux; автомат — SessionSentinel).
     SessionSentinel* m_sessionSentinel = nullptr;
+#ifdef AMNEZIA_DESKTOP
+    // 22.12.2026: срок на рукопожатие AmneziaWG при переподключении после сна или смены сети.
+    ReconnectHandshakeWatch* m_reconnectWatch = nullptr;
+    QString m_awgTunnelIp;   // адрес туннеля AmneziaWG из последнего ответа сервера (пусто — не известен)
+#endif
     // Идёт восстановление после смерти пути при живой сети: тот же путь заново → запасные пути → следующий сервер.
     // Пока оно идёт, каждую неудачную пробу судит обычная ветка мёртвого туннеля (сеть только что проверена),
     // а не сторож.
