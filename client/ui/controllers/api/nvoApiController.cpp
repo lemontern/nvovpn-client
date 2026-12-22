@@ -471,6 +471,12 @@ void NvoApiController::connectViaStealthFallback()
     m_switchReason = m_lastDeadReason.isEmpty() ? QStringLiteral("no_handshake") : m_lastDeadReason;
     m_switchPhase = eventPhase();
     m_lastDeadReason.clear();
+#ifdef AMNEZIA_DESKTOP
+    // 22.12.2026: причину ухода сообщаем серверу и в самом запросе (поле fallback_reason, до 40 знаков) — для его
+    // отчётов: no_handshake, tunnel_lost, awg_rehandshake_timeout, tunnel_error_<код>. Сервер, который поля не
+    // знает, его пропускает.
+    m_fallbackReason = m_switchReason.left(40);
+#endif
     requestConfig(m_lastConnectServerId, QStringLiteral("vless"));
 }
 
@@ -2035,6 +2041,9 @@ void NvoApiController::redeemPromo(const QString &code)
 void NvoApiController::requestConfig(int serverId, const QString &protocol)
 {
     if (m_token.isEmpty()) {
+#ifdef AMNEZIA_DESKTOP
+        m_fallbackReason.clear();   // запрос не уйдёт: причина ухода не должна достаться следующему, обычному запросу
+#endif
         emit errorOccurred(tr("Сначала войдите в аккаунт"));
         return;
     }
@@ -2050,12 +2059,27 @@ void NvoApiController::requestConfig(int serverId, const QString &protocol)
     m_currentPath = viaStealth ? QStringLiteral("vless") : QStringLiteral("awg");
     setBusy(true);
     const int startBase = m_apiBaseIdx;
+#ifdef AMNEZIA_DESKTOP
+    QJsonObject body { { "server_id", serverId }, { "protocol", protocol },
+                       { "device_name", deviceName() } };
+    // Причина ухода на запасной протокол (см. connectViaStealthFallback()): только в запросе самого ухода.
+    const QString fallbackReason = viaStealth ? m_fallbackReason : QString();
+    m_fallbackReason.clear();
+    if (!fallbackReason.isEmpty()) {
+        body.insert(QStringLiteral("fallback_reason"), fallbackReason);
+    }
+#else
     const QJsonObject body { { "server_id", serverId }, { "protocol", protocol },
                              { "device_name", deviceName() } };
+#endif
     const int gen = m_connectGen;
     QNetworkReply *reply = m_nam->post(makeRequest(QStringLiteral("/connect"), true),
                                        QJsonDocument(body).toJson(QJsonDocument::Compact));
+#ifdef AMNEZIA_DESKTOP
+    connect(reply, &QNetworkReply::finished, this, [this, reply, serverId, protocol, startBase, gen, fallbackReason]() {
+#else
     connect(reply, &QNetworkReply::finished, this, [this, reply, serverId, protocol, startBase, gen]() {
+#endif
         reply->deleteLater();
         if (gen != m_connectGen) {
             // 21.12.2026: пока шёл запрос, человек отключился, вышел из аккаунта или начал новую попытку. Этот ответ
@@ -2095,6 +2119,9 @@ void NvoApiController::requestConfig(int serverId, const QString &protocol)
             // Сначала: не заблокирован ли сам API-домен? Сетевая недоступность → резерв и повтор
             // ТОГО ЖЕ сервера. Это не проблема ноды, перебор серверов (failover) тут бесполезен.
             if (maybeSwitchBase(reply, startBase)) {
+#ifdef AMNEZIA_DESKTOP
+                m_fallbackReason = fallbackReason;   // тот же запрос через другую базу — с той же причиной
+#endif
                 requestConfig(serverId, protocol);
                 return;
             }

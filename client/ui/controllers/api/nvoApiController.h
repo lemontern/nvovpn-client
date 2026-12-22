@@ -302,6 +302,9 @@ private:
     qint64 m_tunnelUpMs = -1;                    // когда туннель встал (-1 — не поднят)
     qint64 m_pendingUpMs = -1;                   // время подъёма, ждущее пробы: tunnel_up шлём, только когда данные пошли
     QString m_lastDeadReason;                    // причина последнего tunnel_dead — уйдёт в reason перехода на запасной путь
+#ifdef AMNEZIA_DESKTOP
+    QString m_fallbackReason;   // причина ухода на запасной протокол для ближайшего запроса /connect
+#endif
     QString m_switchReason;                      // почему начат текущий переход: no_handshake | tunnel_lost | probe_fail
     // Фаза (поле phase в tunnel_dead, switch, connect_fail): «connect» — с нажатия «Подключить» туннель ещё ни разу не
     // прошёл пробу (первичное подключение); «session» — данные уже шли, а потом что-то случилось. Серверу это нужно,
