@@ -26,10 +26,25 @@
 #ifdef Q_OS_WIN
     #include <winsock2.h>
     #include <ws2tcpip.h>
+    #include "xrayleftovers.h"
 #endif
 #ifdef Q_OS_LINUX
     #include <sys/socket.h>
     #include "xray_defs.h"
+#endif
+#ifdef Q_OS_WIN
+
+namespace {
+
+// NvoVPN: уборка соединений, которые остановленное ядро оставило открытыми (см. xrayleftovers.h). Создаётся при
+// первом обращении — в потоке службы — и не разрушается: к объекту привязаны таймеры повторных проходов.
+XrayLeftovers &coreLeftovers()
+{
+    static XrayLeftovers *const leftovers = new XrayLeftovers;
+    return *leftovers;
+}
+
+} // namespace
 #endif
 
 bool Xray::startXray(const QString &cfg)
@@ -96,6 +111,11 @@ bool Xray::startXray(const QString &cfg)
     // NvoVPN: с этого мига в ядре есть экземпляр, и закрыть его может только остановка — в том числе когда запуск
     // ниже не удался: ядро запускает свои части по очереди и при ошибке оставляет уже запущенные работать.
     m_coreOpened = true;
+#ifdef Q_OS_WIN
+    // Новое ядро сейчас начнёт открывать свои соединения: повторные проходы уборки после прежней остановки
+    // прекращаются, иначе они закрыли бы и их.
+    coreLeftovers().coreStarting();
+#endif
 
     if (auto err = amnezia_xray_start(); err != nullptr) {
         qDebug() << "[xray] failed to start: " << err;
@@ -125,6 +145,13 @@ bool Xray::stopXray()
             amnezia_xray_free(err);
             success = false;
         }
+#ifdef Q_OS_WIN
+        // Остановка закрывает только экземпляр ядра: соединения с сервером, которые оно держало открытыми, живут
+        // до своих таймаутов (около полутора минут) и при частых переподключениях копятся — и в службе, и висящими
+        // сеансами на сервере. Закрываем их: сразу и ещё несколько раз, пока не запущено новое ядро. Делаем это при
+        // любом ответе ядра на остановку: оставшимся соединениям жить незачем.
+        coreLeftovers().coreStopped();
+#endif
     }
 
 #ifdef Q_OS_MAC
