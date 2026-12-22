@@ -26,6 +26,11 @@ private:
     void sockCallback(uintptr_t fd);
     void logHandler(char* str);
 
+    // NvoVPN: в ядре есть экземпляр, созданный настройкой и ещё не закрытый остановкой. Закрыть его нужно ровно
+    // один раз: без этого после неудачного запуска остаются работать уже запущенные части ядра, а повторное
+    // закрытие ядро выполняет заново и отвечает на него ошибкой.
+    bool m_coreOpened = false;
+
 #ifdef Q_OS_LINUX
     QByteArray m_defaultIfaceName;
 #else

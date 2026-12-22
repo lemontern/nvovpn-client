@@ -93,6 +93,9 @@ bool Xray::startXray(const QString &cfg)
         amnezia_xray_free(err);
         return false;
     }
+    // NvoVPN: с этого мига в ядре есть экземпляр, и закрыть его может только остановка — в том числе когда запуск
+    // ниже не удался: ядро запускает свои части по очереди и при ошибке оставляет уже запущенные работать.
+    m_coreOpened = true;
 
     if (auto err = amnezia_xray_start(); err != nullptr) {
         qDebug() << "[xray] failed to start: " << err;
@@ -107,10 +110,21 @@ bool Xray::stopXray()
 {
     qDebug() << "Xray::stopXray()";
     bool success = true;
-    if (auto err = amnezia_xray_stop(); err != nullptr) {
-        qDebug() << "[xray] failed to stop: " << err;
-        amnezia_xray_free(err);
-        success = false;
+    if (!m_coreOpened) {
+        // NvoVPN: закрывать нечего — экземпляр уже закрыт либо его не создавали. Приложение на одно отключение зовёт
+        // остановку до трёх раз; раньше ядро на повторные вызовы закрывало уже закрытый экземпляр заново и отвечало
+        // ошибкой, служба возвращала «не удалось», и в журнале приложения появлялось «Failed to stop xray» —
+        // неотличимо от настоящей неудачи.
+        qDebug() << "[xray] no core instance is open, nothing to stop";
+    } else {
+        // Один вызов на один экземпляр, каков бы ни был ответ: ядро закрывает все свои части за один проход, и
+        // повторный вызов этого не улучшит.
+        m_coreOpened = false;
+        if (auto err = amnezia_xray_stop(); err != nullptr) {
+            qWarning() << "[xray] the core reported an error while stopping:" << err;
+            amnezia_xray_free(err);
+            success = false;
+        }
     }
 
 #ifdef Q_OS_MAC

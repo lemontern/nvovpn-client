@@ -114,7 +114,7 @@ void LocalServer::releaseAbandonedSession(const QString &reason)
     KillSwitch::instance()->disableKillSwitch();
     Router::StartRoutingIpv6();
     Router::restoreResolvers();
-    Xray::getInstance().stopXray();
+    const bool coreStopped = Xray::getInstance().stopXray();
     m_ipcServer.stopAbandonedProcesses();
     Router::flushDns();
     Router::clearSavedRoutes();
@@ -126,6 +126,10 @@ void LocalServer::releaseAbandonedSession(const QString &reason)
     KillSwitch::instance()->disableKillSwitch();
 #endif
 
-    qInfo() << "The VPN session left in the service is released";
+    if (coreStopped) {
+        qInfo() << "The VPN session left in the service is released";
+    } else {
+        qWarning() << "The VPN session left in the service is released, but the xray core reported an error while stopping";
+    }
 }
 
