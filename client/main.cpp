@@ -19,10 +19,13 @@
 #if !defined(Q_OS_ANDROID) && !defined(Q_OS_IOS) && !defined(MACOS_NE)
 bool isAnotherInstanceRunning()
 {
+    // NvoVPN: имя — своё, то же, что слушает AmneziaApplication::startLocalServer(). Прежнее совпадало с именем
+    // оригинального AmneziaVPN: пока его окно запущено (хотя бы свёрнуто), NvoVPN принимал его за свою вторую
+    // копию и через секунду выходил, а на экран поднималось чужое окно.
     QLocalSocket socket;
-    socket.connectToServer("AmneziaVPNInstance");
+    socket.connectToServer("NvoVPNInstance");
     if (socket.waitForConnected(500)) {
-        qWarning() << "AmneziaVPN is already running";
+        qWarning() << "NvoVPN is already running";
         return true;
     }
     return false;
