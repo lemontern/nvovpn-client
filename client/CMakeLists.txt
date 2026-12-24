@@ -140,6 +140,7 @@ if(WIN32)
         iphlpapi
         ws2_32
         gdi32
+        advapi32    # NvoVPN: владелец канала службы (ipc/ipcpipeowner.h) — GetSecurityInfo и другие
     )
 
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup")
