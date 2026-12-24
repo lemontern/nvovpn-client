@@ -62,6 +62,12 @@ int IpcServer::createPrivilegedProcess()
             pd.serverNode->addHostSideConnection(socket);
             pd.serverNode->enableRemoting(pd.ipcProcess.data());
         }
+        // NvoVPN: канал процесса нужен одному подключению — окну, которое этот процесс создало. Приняв его, канал
+        // больше не слушаем. Раньше он слушал до перезапуска службы: на каждый запуск tun2socks в системе оставалось
+        // имя канала с полусотней слушающих экземпляров, и к нему мог подключиться кто-то ещё. Закрытие отложено до
+        // возврата в цикл событий: закрывать сервер прямо из его же сигнала нельзя.
+        QLocalServer *listener = pd.localServer.data();
+        QMetaObject::invokeMethod(listener, [listener]() { listener->close(); }, Qt::QueuedConnection);
     });
 
     QObject::connect(pd.serverNode.data(), &QRemoteObjectHost::error, this,
