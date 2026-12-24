@@ -14,7 +14,12 @@
 #include "windowstunnelservice.h"
 #include "wireguardutilswindows.h"
 
-#define TUNNEL_SERVICE_NAME L"AmneziaWGTunnel$AmneziaVPN"
+// NvoVPN: имя службы туннеля AmneziaWG — своё. Часть после «$» — имя адаптера
+// (WireguardUtilsWindows::s_interfaceName()).
+#define TUNNEL_SERVICE_NAME L"AmneziaWGTunnel$NvoVPN"
+// Прежнее имя. Под ним службу туннеля создавали версии NvoVPN до 1.0.6.8 включительно — и под ним же её создаёт
+// оригинальный AmneziaVPN. Службу с этим именем снимаем, только если она наша (WindowsTunnelService).
+#define LEGACY_TUNNEL_SERVICE_NAME L"AmneziaWGTunnel$AmneziaVPN"
 
 class WindowsDaemon final : public Daemon {
   Q_DISABLE_COPY_MOVE(WindowsDaemon)

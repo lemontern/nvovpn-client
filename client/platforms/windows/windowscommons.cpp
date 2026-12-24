@@ -134,7 +134,8 @@ int WindowsCommons::VPNAdapterIndex() {
   // For someReason QNetworkInterface::fromName(MozillaVPN) does not work >:(
   auto adapterList = QNetworkInterface::allInterfaces();
   for (const auto& adapter : adapterList) {
-    if (adapter.humanReadableName().contains("AmneziaVPN")) {
+    // NvoVPN: имя адаптера туннеля AmneziaWG — WireguardUtilsWindows::s_interfaceName().
+    if (adapter.humanReadableName().contains("NvoVPN")) {
       return adapter.index();
     }
   }

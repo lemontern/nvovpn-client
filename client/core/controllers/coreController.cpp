@@ -92,7 +92,7 @@ namespace {
 
 #ifdef AMNEZIA_DESKTOP
     // То же для туннеля AmneziaWG: есть ли у устройства сеть, кроме самого туннеля. Интерфейс туннеля узнаём по
-    // имени — служба создаёт его под постоянным именем («AmneziaVPN» на Windows, WireguardUtilsWindows::s_interfaceName();
+    // имени — служба создаёт его под постоянным именем («NvoVPN» на Windows, WireguardUtilsWindows::s_interfaceName();
     // «amn0» на остальных, WG_INTERFACE) — и по адресу из ответа сервера, если он известен.
     bool deviceHasNetworkBesidesAwgTunnel(const QString &tunnelIp)
     {
@@ -101,7 +101,8 @@ namespace {
         // На Windows «сетью» считается только адаптер со шлюзом. Виртуальные адаптеры гипервизоров (Hyper-V, WSL,
         // VirtualBox, VMware) подняты всегда и имеют адрес: по ним сеть «была бы» и сразу после пробуждения, когда
         // настоящей сети ещё нет, — срок вышел бы зря, а запрос к серверу за запасным протоколом не прошёл бы.
-        return NetworkUtilities::hasGatewayOutsideTunnel(QStringLiteral("AmneziaVPN"), tunnelAddress);
+        // Имя адаптера туннеля AmneziaWG задаёт служба: WireguardUtilsWindows::s_interfaceName().
+        return NetworkUtilities::hasGatewayOutsideTunnel(QStringLiteral("NvoVPN"), tunnelAddress);
 #else
         const QList<QNetworkInterface> interfaces = QNetworkInterface::allInterfaces();
         for (const QNetworkInterface &iface : interfaces) {

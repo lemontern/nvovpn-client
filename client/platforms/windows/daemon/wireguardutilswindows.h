@@ -30,7 +30,9 @@ class WireguardUtilsWindows final : public WireguardUtils {
   QString interfaceName() override {
     return WireguardUtilsWindows::s_interfaceName();
   }
-  static const QString s_interfaceName() { return "AmneziaVPN"; }
+  // NvoVPN: имя адаптера туннеля AmneziaWG — своё (раньше «AmneziaVPN», как у оригинального AmneziaVPN). От него же
+  // библиотека туннеля образует имя своего канала управления (TUNNEL_NAMED_PIPE в windowstunnelservice.cpp).
+  static const QString s_interfaceName() { return "NvoVPN"; }
   bool addInterface(const InterfaceConfig& config) override;
   bool deleteInterface() override;
 

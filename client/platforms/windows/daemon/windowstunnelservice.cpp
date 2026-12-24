@@ -6,18 +6,23 @@
 
 #include <Windows.h>
 
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QFileInfo>
 #include <QScopeGuard>
 
 #include "leakdetector.h"
 #include "logger.h"
 #include "platforms/windows/windowscommons.h"
 #include "platforms/windows/windowsutils.h"
+#include "tunnelservicecommand.h"
 #include "windowsdaemon.h"
 
+// NvoVPN: канал управления туннелем создаёт библиотека туннеля; его имя кончается именем адаптера
+// (WireguardUtilsWindows::s_interfaceName()), всё до него задано в самой библиотеке.
 #define TUNNEL_NAMED_PIPE \
   "\\\\."                 \
-  "\\pipe\\ProtectedPrefix\\Administrators\\AmneziaWG\\AmneziaVPN"
+  "\\pipe\\ProtectedPrefix\\Administrators\\AmneziaWG\\NvoVPN"
 
 constexpr uint32_t WINDOWS_TUNNEL_MONITOR_TIMEOUT_MSEC = 2000;
 
@@ -44,6 +49,25 @@ WindowsTunnelService::WindowsTunnelService(QObject* parent) : QObject(parent) {
     logger.info() << "Tunnel already exists. Terminating it.";
     stopAndDeleteTunnelService(service);
     CloseServiceHandle(service);
+  }
+
+  // NvoVPN: служба туннеля под прежним именем. Если её оставила прежняя версия NvoVPN (после обновления: служба
+  // приложения была завершена, не сняв туннель), её надо снять — иначе старый туннель продолжит работать рядом с
+  // новым. Если же её создал оригинальный AmneziaVPN, это его работающий туннель: не трогаем. Чья служба, видно по
+  // исполняемому файлу в её командной строке.
+  SC_HANDLE legacy = OpenService((SC_HANDLE)m_scm, LEGACY_TUNNEL_SERVICE_NAME,
+                                 SERVICE_ALL_ACCESS);
+  if (legacy != nullptr) {
+    const QString ownExe = QFileInfo(qApp->applicationFilePath()).fileName();
+    if (tunnelServiceCommandRunsExe(tunnelServiceCommandLine(legacy), ownExe)) {
+      logger.info() << "A tunnel service left by a previous NvoVPN version "
+                       "exists. Terminating it.";
+      stopAndDeleteTunnelService(legacy);
+    } else {
+      logger.info() << "A tunnel service with the former name belongs to "
+                       "another program. It is left alone.";
+    }
+    CloseServiceHandle(legacy);
   }
 
   connect(&m_timer, &QTimer::timeout, this, &WindowsTunnelService::timeout);
@@ -148,7 +172,7 @@ bool WindowsTunnelService::start(const QString& configData) {
 
   logger.debug() << "Service:" << qApp->applicationFilePath();
 
-  service = CreateService(scm, TUNNEL_SERVICE_NAME, L"Amnezia VPN (tunnel)",
+  service = CreateService(scm, TUNNEL_SERVICE_NAME, L"NvoVPN (tunnel)",
                           SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
                           SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
                           (const wchar_t*)serviceCmdline.utf16(), nullptr, 0,
@@ -159,7 +183,7 @@ bool WindowsTunnelService::start(const QString& configData) {
   }
 
   SERVICE_DESCRIPTION sd = {
-      (wchar_t*)L"Manages the Amnezia VPN tunnel connection"};
+      (wchar_t*)L"Manages the NvoVPN tunnel connection"};
 
   if (!ChangeServiceConfig2(service, SERVICE_CONFIG_DESCRIPTION, &sd)) {
     WindowsUtils::windowsLog(
