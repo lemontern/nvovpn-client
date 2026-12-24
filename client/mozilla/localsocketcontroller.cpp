@@ -103,7 +103,8 @@ void LocalSocketController::initializeInternal() {
   m_daemonState = eInitializing;
 
 #ifdef MZ_WINDOWS
-  QString path = "\\\\.\\pipe\\amneziavpn";
+  // NvoVPN: имя канала своё — то же, что слушает служба (client/daemon/daemonlocalserver.cpp).
+  QString path = "\\\\.\\pipe\\nvovpn";
 #else
   QString path = "/var/run/amneziavpn/daemon.socket";
   if (!QFileInfo::exists(path)) {

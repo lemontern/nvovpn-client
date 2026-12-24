@@ -83,7 +83,10 @@ bool DaemonLocalServer::initialize() {
 
 QString DaemonLocalServer::daemonPath() const {
 #if defined(MZ_WINDOWS)
-  return "\\\\.\\pipe\\amneziavpn";
+  // NvoVPN: имя канала демона туннеля — своё. Прежнее совпадало с каналом оригинального AmneziaVPN: на компьютере
+  // с обеими программами обе службы слушали одно имя, и команды окна (включить, выключить, состояние туннеля
+  // AmneziaWG) могли уйти чужой службе. К этому имени подключается client/mozilla/localsocketcontroller.cpp.
+  return "\\\\.\\pipe\\nvovpn";
 #endif
 #if defined(MZ_MACOS) || defined(MZ_LINUX)
   QDir dir("/var/run");
