@@ -1,5 +1,9 @@
-sc stop AmneziaWGTunnel$AmneziaVPN
-sc delete AmneziaWGTunnel$AmneziaVPN
+rem NvoVPN: the AmneziaWG tunnel service of this application.
+sc stop AmneziaWGTunnel$NvoVPN
+sc delete AmneziaWGTunnel$NvoVPN
+rem NvoVPN: versions up to 1.0.6.8 created the tunnel service under the name that the original AmneziaVPN uses too.
+rem Such a service is removed only when its command line starts NvoVPN-service.exe; the one of AmneziaVPN is left alone.
+powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Service | Where-Object { $_.Name -eq 'AmneziaWGTunnel$AmneziaVPN' -and $_.PathName -match '^\x22?[^\x22]*[\\/]NvoVPN-service\.exe' } | ForEach-Object { & sc.exe stop $_.Name; & sc.exe delete $_.Name }"
 taskkill /IM "NvoVPN-service.exe" /F
 taskkill /IM "NvoVPN.exe" /F
 rem NvoVPN: a tun2socks left by the previous service (the service is terminated by force) keeps the tun2 adapter,
