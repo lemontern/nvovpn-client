@@ -77,8 +77,9 @@ private:
     void closeRefused();
     void setForeign(bool foreign, const QString &reason = QString());
 
-    bool m_refused = false;             // текущее подключение — к чужому каналу: не читаем и не пишем
+    bool m_refused = false;             // подключение — к чужому каналу: не читаем и не пишем (до своего канала)
     bool m_closePending = false;        // его закрытие поставлено в очередь событий
+    bool m_lastAttemptRefused = false;  // последняя попытка подключения кончилась отказом от канала
     bool m_foreign = false;             // это подключение учтено в счётчике отказов (ipcForeignChannelSeen)
     bool m_singleConnection = false;
     bool m_wasConnected = false;        // своё подключение уже было

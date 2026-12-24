@@ -131,6 +131,7 @@ void TrustedLocalClientIo::connectToServer()
         return;
     }
     m_busyChecks = 0;
+    m_lastAttemptRefused = false;       // новая попытка: её ошибки относятся уже к ней
     m_socket->connectToServer(url().path());
 }
 
@@ -212,8 +213,10 @@ void TrustedLocalClientIo::onError(QLocalSocket::LocalSocketError error)
     case QLocalSocket::ConnectionRefusedError:
         // Службы нет либо соединение оборвалось: подождать и попробовать снова. (Штатный способ Qt на Windows
         // после ConnectionError попыток не повторяет; здесь повторяем по той же причине, что и выше.) Если это
-        // не ошибка на подключении, от которого уже отказались, канал больше не считается чужим.
-        if (!m_refused) {
+        // не ошибка на подключении, от которого уже отказались, канал больше не считается чужим. (На Windows
+        // ошибка приходит после уведомления «подключения больше нет», поэтому смотрим не на текущее
+        // подключение, а на исход последней попытки.)
+        if (!m_lastAttemptRefused) {
             setForeign(false);
         }
         emit shouldReconnect(this);
@@ -230,10 +233,6 @@ void TrustedLocalClientIo::onStateChanged(QLocalSocket::LocalSocketState state)
         emit shouldReconnect(this);
     }
 
-    if (state == QLocalSocket::UnconnectedState) {
-        m_refused = false;      // подключения больше нет; следующее проверяется заново
-    }
-
     if (state == QLocalSocket::ConnectedState) {
         // Подключение только что установлено: по нему ещё ничего не прочитано и не записано.
         QString reason;
@@ -243,12 +242,14 @@ void TrustedLocalClientIo::onStateChanged(QLocalSocket::LocalSocketState state)
             // событий: это уведомление приходит из середины подключения сокета, и закрывать сокет прямо в нём
             // нельзя.
             m_refused = true;
+            m_lastAttemptRefused = true;
             m_closePending = true;
             QMetaObject::invokeMethod(this, [this]() { closeRefused(); }, Qt::QueuedConnection);
             return;
         }
 
         m_refused = false;
+        m_lastAttemptRefused = false;
         m_closePending = false;
         m_wasConnected = true;
         setForeign(false);
