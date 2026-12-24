@@ -5146,6 +5146,10 @@ For more detailed information, you can
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>The %1 service channel is taken by another program. Restart your computer; if the error persists, contact support</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>OpenSSL failed</source>
         <translation type="unfinished"></translation>
     </message>

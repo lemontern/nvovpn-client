@@ -60,6 +60,7 @@ QString errorString(ErrorCode code) {
     // Distro errors
     case (ErrorCode::OpenVpnExecutableMissing): errorMessage = QObject::tr("OpenVPN executable missing"); break;
     case (ErrorCode::AmneziaServiceConnectionFailed): errorMessage = QObject::tr("%1 helper service error").arg(QStringLiteral(APPLICATION_NAME)); break;
+    case (ErrorCode::AmneziaServiceChannelForeign): errorMessage = QObject::tr("The %1 service channel is taken by another program. Restart your computer; if the error persists, contact support").arg(QStringLiteral(APPLICATION_NAME)); break;
     case (ErrorCode::OpenSslFailed): errorMessage = QObject::tr("OpenSSL failed"); break;
 
     // VPN errors

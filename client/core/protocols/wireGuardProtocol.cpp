@@ -56,6 +56,13 @@ void WireguardProtocol::stop()
 
 ErrorCode WireguardProtocol::startMzImpl()
 {
+    // NvoVPN: канал демона туннеля создала не наша служба — настройки туннеля (с ключами) в него не уходят,
+    // подключение не начинается, человеку называется причина. m_impl создаётся в конструкторе как
+    // LocalSocketController.
+    if (static_cast<LocalSocketController *>(m_impl.get())->channelForeign()) {
+        return ErrorCode::AmneziaServiceChannelForeign;
+    }
+
     QString protocolName = m_rawConfig.value("protocol").toString();
     QJsonObject vpnConfigData = m_rawConfig.value(protocolName + "_config_data").toObject();
     vpnConfigData[configKey::hostName] = NetworkUtilities::getIPAddress(vpnConfigData.value(configKey::hostName).toString());

@@ -1,12 +1,20 @@
 #include "ipcClient.h"
 #include "ipc.h"
+#include "ipcTrustedTransport.h"
 #include <QRemoteObjectNode>
 #include <QtNetwork/qlocalsocket.h>
 
 IpcClient::IpcClient(QObject *parent) : QObject(parent)
 {
-    m_node.connectToNode(QUrl("local:" + amnezia::getIpcServiceUrl()));
+    // NvoVPN: на Windows адрес ведёт на подключение с проверкой владельца канала (ipcTrustedTransport.h).
+    m_node.connectToNode(amnezia::ipcClientUrl(amnezia::getIpcServiceUrl()));
     m_interface.reset(m_node.acquire<IpcInterfaceReplica>());
+}
+
+amnezia::ErrorCode IpcClient::serviceFailureCode()
+{
+    return amnezia::ipcForeignChannelSeen() ? amnezia::ErrorCode::AmneziaServiceChannelForeign
+                                            : amnezia::ErrorCode::AmneziaServiceConnectionFailed;
 }
 
 IpcClient& IpcClient::Instance()
@@ -42,9 +50,16 @@ QSharedPointer<IpcProcessInterfaceReplica> IpcClient::CreatePrivilegedProcess()
         }
 
         const int pid = createPrivilegedProcess.returnValue();
+        // NvoVPN: служба не смогла открыть канал процесса (например, его имя занято другой программой) и вернула
+        // отрицательный номер. Раньше приложение всё равно подключалось к каналу с таким «номером» и ждало ответа
+        // полминуты.
+        if (pid < 0) {
+            qCritical() << "IpcClient::CreatePrivilegedProcess(): the service could not open the process channel";
+            return nullptr;
+        }
 
         auto* node = new QRemoteObjectNode();
-        node->connectToNode(QUrl(QString("local:%1").arg(amnezia::getIpcProcessUrl(pid))));
+        node->connectToNode(amnezia::ipcProcessChannelUrl(amnezia::getIpcProcessUrl(pid)));
 
         QSharedPointer<IpcProcessInterfaceReplica> rep(
             node->acquire<IpcProcessInterfaceReplica>(),

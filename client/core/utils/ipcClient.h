@@ -4,6 +4,7 @@
 #include <QLocalSocket>
 #include <QObject>
 
+#include "core/utils/errorCodes.h"
 #include "rep_ipc_interface_replica.h"
 #include "rep_ipc_process_interface_replica.h"
 
@@ -17,6 +18,11 @@ public:
 
     static QSharedPointer<IpcInterfaceReplica> Interface();
     static QSharedPointer<IpcProcessInterfaceReplica> CreatePrivilegedProcess();
+
+    // NvoVPN: каким кодом сообщить человеку, что служба недоступна. Если приложение отказалось от канала службы,
+    // потому что его создала другая программа (см. ipcTrustedTransport.h), — отдельный код с этой причиной;
+    // иначе прежняя общая ошибка службы.
+    static amnezia::ErrorCode serviceFailureCode();
 
     template <typename Func>
     static auto withInterface(Func func)

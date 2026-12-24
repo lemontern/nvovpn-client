@@ -36,6 +36,10 @@ class LocalSocketController final : public ControllerImpl {
 
   bool multihopSupported() override { return true; }
 
+  // NvoVPN: канал демона туннеля создала не наша служба (см. ipc/ipcpipeowner.h) — приложение от него отказалось
+  // и настройки туннеля в него не отправляет.
+  bool channelForeign() const { return m_channelForeign; }
+
  private:
   void initializeInternal();
   void disconnectInternal();
@@ -64,6 +68,10 @@ class LocalSocketController final : public ControllerImpl {
 
   QTimer m_initializingTimer;
   uint32_t m_initializingRetry = 0;
+
+  // NvoVPN: владелец канала проверен при подключении; без этого в канал ничего не пишется.
+  bool m_channelTrusted = false;
+  bool m_channelForeign = false;
 };
 
 #endif  // LOCALSOCKETCONTROLLER_H

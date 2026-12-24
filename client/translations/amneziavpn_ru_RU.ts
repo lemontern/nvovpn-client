@@ -5821,6 +5821,10 @@ Create one from the current settings.</source>
         <translation>Ошибка вспомогательной службы %1</translation>
     </message>
     <message>
+        <source>The %1 service channel is taken by another program. Restart your computer; if the error persists, contact support</source>
+        <translation>Канал службы %1 занят другой программой. Перезагрузите компьютер; если ошибка повторится, напишите в поддержку</translation>
+    </message>
+    <message>
         <source>OpenSSL failed</source>
         <translation>Ошибка OpenSSL</translation>
     </message>

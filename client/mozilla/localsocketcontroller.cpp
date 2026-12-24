@@ -29,6 +29,9 @@
 #include "core/utils/constants/configKeys.h"
 #include "core/utils/constants/protocolConstants.h"
 
+// После остальных заголовков: на Windows ipcpipeowner.h подключает windows.h.
+#include "../../ipc/ipcpipeowner.h"
+
 // How many times do we try to reconnect.
 constexpr int MAX_CONNECTION_RETRY = 10;
 
@@ -45,8 +48,11 @@ LocalSocketController::LocalSocketController() {
   m_socket = new QLocalSocket(this);
   connect(m_socket, &QLocalSocket::connected, this,
           &LocalSocketController::daemonConnected);
-  connect(m_socket, &QLocalSocket::disconnected, this,
-          [&] { errorOccurred(QLocalSocket::PeerClosedError); });
+  connect(m_socket, &QLocalSocket::disconnected, this, [&] {
+    // NvoVPN: следующее подключение проверяется заново.
+    m_channelTrusted = false;
+    errorOccurred(QLocalSocket::PeerClosedError);
+  });
   connect(m_socket, &QLocalSocket::errorOccurred, this,
           &LocalSocketController::errorOccurred);
   connect(m_socket, &QLocalSocket::readyRead, this,
@@ -113,12 +119,38 @@ void LocalSocketController::initializeInternal() {
 #endif
 
   logger.debug() << "Connecting to:" << path;
+
+  // NvoVPN: канал с этим именем есть, но свободных экземпляров у него нет. У службы они есть всегда, значит, это
+  // не её канал; подключение к такому каналу ещё и ждало бы свободного экземпляра до пяти секунд, останавливая
+  // окно (см. ipc/ipcpipeowner.h). Не подключаемся; дальше — как при недоступной службе.
+  if (!amnezia::ipcPipeAcceptsConnections(path)) {
+    m_channelForeign = true;
+    logger.error() << "The tunnel daemon channel is not used: it exists but has no free instances";
+    errorOccurred(QLocalSocket::ConnectionRefusedError);
+    return;
+  }
+
   m_socket->connectToServer(path);
 }
 
 void LocalSocketController::daemonConnected() {
   logger.debug() << "Daemon connected";
   Q_ASSERT(m_daemonState == eInitializing);
+
+  // NvoVPN: по этому каналу уходят настройки туннеля AmneziaWG вместе с ключами. Им можно пользоваться, только
+  // если канал создала служба: владелец — система или администраторы (см. ipc/ipcpipeowner.h). Иначе
+  // подключение закрывается, ничего не отправив; дальше — как при недоступной службе.
+  QString reason;
+  if (!amnezia::ipcPipeOwnerIsTrusted(m_socket, &reason)) {
+    m_channelTrusted = false;
+    m_channelForeign = true;
+    logger.error() << "The tunnel daemon channel is not used:" << reason;
+    m_socket->abort();
+    return;
+  }
+  m_channelForeign = false;
+  m_channelTrusted = true;
+
   checkStatus();
 }
 
@@ -549,6 +581,11 @@ void LocalSocketController::parseCommand(const QByteArray& command) {
 
 void LocalSocketController::write(const QJsonObject& json) {
   Q_ASSERT(m_socket);
+  // NvoVPN: пока владелец канала не проверен (нет подключения либо канал чужой), в него ничего не пишется.
+  if (!m_channelTrusted) {
+    logger.warning() << "Nothing is sent: there is no verified connection to the tunnel daemon";
+    return;
+  }
   m_socket->write(QJsonDocument(json).toJson(QJsonDocument::Compact));
   m_socket->write("\n");
   m_socket->flush();

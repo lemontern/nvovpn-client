@@ -156,7 +156,7 @@ ErrorCode XrayProtocol::start()
                 }
                 return startTun2Socks();
             },
-            []() { return ErrorCode::AmneziaServiceConnectionFailed; });
+            []() { return IpcClient::serviceFailureCode(); });
 }
 
 void XrayProtocol::stop()
@@ -244,7 +244,7 @@ ErrorCode XrayProtocol::startTun2Socks()
     // Если служба не ответила, реплики процесса нет вовсе — раньше следующая строка в таком случае обращалась по
     // пустому указателю.
     if (!createdProcess || !createdProcess->waitForSource()) {
-        return stopped() ? ErrorCode::NoError : ErrorCode::AmneziaServiceConnectionFailed;
+        return stopped() ? ErrorCode::NoError : IpcClient::serviceFailureCode();
     }
     if (stopped()) {
         return ErrorCode::NoError;
@@ -488,5 +488,5 @@ ErrorCode XrayProtocol::setupRouting()
 #endif
                 return ErrorCode::NoError;
             },
-            []() { return ErrorCode::AmneziaServiceConnectionFailed; });
+            []() { return IpcClient::serviceFailureCode(); });
 }

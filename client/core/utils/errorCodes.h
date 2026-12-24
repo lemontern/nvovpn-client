@@ -60,6 +60,8 @@ namespace amnezia
         ExecutableMissing = 604,
         XrayExecutableMissing = 605,
         Tun2SockExecutableMissing = 606,
+        // NvoVPN: канал службы создала другая программа — приложение им не пользуется (ipcTrustedTransport.h)
+        AmneziaServiceChannelForeign = 607,
 
         // VPN errors
         OpenVpnAdaptersInUseError = 700,
