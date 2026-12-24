@@ -15,6 +15,7 @@
 
 #include "logger.h"
 #include "ipcpeer.h"
+#include "ipcpipeguard.h"
 #include "ipcsessionwatch.h"
 #include "router.h"
 #include "killswitch.h"
@@ -41,6 +42,16 @@ int IpcServer::createPrivilegedProcess()
     ProcessDescriptor pd(this);
 
     pd.localServer->setSocketOptions(QLocalServer::WorldAccessOption);
+
+    // NvoVPN: и у канала процесса первый экземпляр создаёт сама служба — он задаёт права канала (см.
+    // ipcpipeguard.h). Имена этих каналов предсказуемы (…_1, …_2, …): если имя заранее заняла посторонняя
+    // программа, канал не открывается, и процесс не создаётся. Свой экземпляр закрывается при выходе отсюда.
+    amnezia::IpcPipeGuard guard;
+    QString guardError;
+    if (!guard.reserve(amnezia::getIpcProcessUrl(m_localpid), &guardError)) {
+        qWarning().noquote() << QString("Unable to open the process channel %1: %2").arg(m_localpid).arg(guardError);
+        return -1;
+    }
 
     if (!pd.localServer->listen(amnezia::getIpcProcessUrl(m_localpid))) {
         qDebug() << QString("Unable to start the server: %1.").arg(pd.localServer->errorString());

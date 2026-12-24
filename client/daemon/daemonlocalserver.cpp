@@ -12,8 +12,9 @@
 #include "leakdetector.h"
 #include "logger.h"
 
-// После остальных заголовков: на Windows ipcpeer.h подключает windows.h.
+// После остальных заголовков: на Windows ipcpeer.h и ipcpipeguard.h подключают windows.h.
 #include "../../ipc/ipcpeer.h"
+#include "../../ipc/ipcpipeguard.h"
 #include "../../ipc/ipcsessionwatch.h"
 
 #if defined(MZ_MACOS) || defined(MZ_LINUX)
@@ -43,6 +44,16 @@ bool DaemonLocalServer::initialize() {
 
   if (QFileInfo::exists(path)) {
     QFile::remove(path);
+  }
+
+  // NvoVPN: первый экземпляр канала служба создаёт сама — он задаёт права канала (см. ipc/ipcpipeguard.h). По
+  // этому каналу приложение передаёт настройки туннеля AmneziaWG вместе с ключами; посторонняя программа не
+  // должна иметь возможности добавить к нему свои экземпляры. Свой экземпляр закрывается при выходе отсюда.
+  amnezia::IpcPipeGuard guard;
+  QString guardError;
+  if (!guard.reserve(path, &guardError)) {
+    logger.error() << "Failed to reserve the daemon path:" << guardError;
+    return false;
   }
 
   if (!m_server.listen(path)) {

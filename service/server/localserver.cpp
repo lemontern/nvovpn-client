@@ -13,6 +13,7 @@
 #include "channelretry.h"
 #include "ipc.h"
 #include "ipcpeer.h"
+#include "ipcpipeguard.h"
 #include "ipcsessionwatch.h"
 #include "killswitch.h"
 #include "logger.h"
@@ -99,7 +100,20 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
 // NvoVPN: открыть канал, по которому приложение командует службой; при неудаче — повтор по таймеру.
 void LocalServer::listenForClients()
 {
-    if (m_server->listen(amnezia::getIpcServiceUrl())) {
+    // NvoVPN: первый экземпляр канала служба создаёт сама — он задаёт права канала: посторонняя программа не
+    // сможет добавить к нему свои экземпляры и принимать подключения приложения (см. ipc/ipcpipeguard.h). Свой
+    // экземпляр закрывается при выходе отсюда, когда QLocalServer уже создал свои.
+    amnezia::IpcPipeGuard guard;
+    QString reason;
+    bool listening = false;
+    if (guard.reserve(amnezia::getIpcServiceUrl(), &reason)) {
+        listening = m_server->listen(amnezia::getIpcServiceUrl());
+        if (!listening) {
+            reason = m_server->errorString();
+        }
+    }
+
+    if (listening) {
         if (m_clientChannelFailures > 0) {
             qInfo().noquote() << QString("The application channel is open after %1 failed attempt(s)").arg(m_clientChannelFailures);
         }
@@ -111,7 +125,7 @@ void LocalServer::listenForClients()
     const int delayMs = channelRetryDelayMs(m_clientChannelFailures);
     qCritical().noquote() << QString("Unable to open the application channel: %1. The application cannot reach the service; "
                                      "failed attempts in a row: %2, the next attempt in %3 s")
-                                     .arg(m_server->errorString())
+                                     .arg(reason)
                                      .arg(m_clientChannelFailures)
                                      .arg(delayMs / 1000);
     QTimer::singleShot(delayMs, this, &LocalServer::listenForClients);
