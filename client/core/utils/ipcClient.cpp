@@ -44,8 +44,8 @@ QSharedPointer<IpcInterfaceReplica> IpcClient::Interface()
 
 QSharedPointer<IpcProcessInterfaceReplica> IpcClient::CreatePrivilegedProcess()
 {
+    amnezia::ipcNoteProcessChannelTaken(false);     // отметка прошлой попытки к этой не относится
     return withInterface([](QSharedPointer<IpcInterfaceReplica> &iface) -> QSharedPointer<IpcProcessInterfaceReplica> {
-        amnezia::ipcNoteProcessChannelTaken(false);     // отметка прошлой попытки к этой не относится
         auto createPrivilegedProcess = iface->createPrivilegedProcess();
         if (!createPrivilegedProcess.waitForFinished()) {
             qCritical() << "Failed to create privileged process";

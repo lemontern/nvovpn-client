@@ -38,8 +38,9 @@ QUrl ipcProcessChannelUrl(const QString &channelName);
 bool ipcForeignChannelSeen();
 
 // Служба ответила, что имя канала процесса занято другой программой (ipc.h, ipcProcessChannelNameTaken): тот же
-// случай, но замечает его служба, а не приложение. Отметка одноразовая: её забирает ближайший вопрос «каким
-// кодом сообщить об отказе службы» (IpcClient::serviceFailureCode) либо снимает следующее создание процесса.
+// случай, но замечает его служба, а не приложение. Отметка одноразовая и недолгая: её забирает ближайший вопрос
+// «каким кодом сообщить об отказе службы» (IpcClient::serviceFailureCode); если его не было, она снимается
+// следующей просьбой создать процесс, а через две секунды перестаёт действовать сама.
 void ipcNoteProcessChannelTaken(bool taken);
 bool ipcTakeProcessChannelTaken();
 

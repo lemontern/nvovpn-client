@@ -1,7 +1,9 @@
 #include "ipcTrustedTransport.h"
 
 #include <QAtomicInt>
+#include <QAtomicInteger>
 #include <QDebug>
+#include <QElapsedTimer>
 
 #ifdef Q_OS_WIN
     #include "ipcpipeowner.h"
@@ -10,8 +12,23 @@
 namespace {
 // Сколько подключений приложения к каналам службы (во всех потоках) сейчас стоит в отказе «канал не службы».
 QAtomicInt s_foreignConnections;
-// 1 — служба только что ответила, что имя канала процесса занято другой программой.
-QAtomicInt s_processChannelTaken;
+// Когда служба ответила, что имя канала процесса занято другой программой: показание часов processClockMs();
+// 0 — отметки нет.
+QAtomicInteger<qint64> s_processChannelTakenAt;
+// Сколько отметка действует, мс. Ответ службы и вопрос «каким кодом сообщить об отказе» идут подряд, в одном
+// вызове; если отметку вовремя не забрали (подключение успели отменить), к следующей неудаче она не относится.
+constexpr qint64 processChannelTakenLifetimeMs = 2000;
+
+// Монотонные часы процесса, мс; всегда больше нуля.
+qint64 processClockMs()
+{
+    static const QElapsedTimer clock = []() {
+        QElapsedTimer timer;
+        timer.start();
+        return timer;
+    }();
+    return clock.elapsed() + 1;
+}
 
 #ifdef Q_OS_WIN
 // Способы подключения регистрируются один раз, до первого подключения. Инициализация статической переменной в
@@ -38,12 +55,13 @@ bool ipcForeignChannelSeen()
 
 void ipcNoteProcessChannelTaken(bool taken)
 {
-    s_processChannelTaken.storeRelaxed(taken ? 1 : 0);
+    s_processChannelTakenAt.storeRelaxed(taken ? processClockMs() : 0);
 }
 
 bool ipcTakeProcessChannelTaken()
 {
-    return s_processChannelTaken.fetchAndStoreRelaxed(0) != 0;
+    const qint64 notedAt = s_processChannelTakenAt.fetchAndStoreRelaxed(0);
+    return notedAt != 0 && processClockMs() - notedAt <= processChannelTakenLifetimeMs;
 }
 
 QUrl ipcClientUrl(const QString &channelName)
