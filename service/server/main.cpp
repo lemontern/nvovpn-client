@@ -30,8 +30,13 @@ int runApplication(int argc, char** argv)
         }
 
         if (!tokens.empty() && tokens[0] == "tunneldaemon") {
-            WindowsDaemonTunnel *daemon = new WindowsDaemonTunnel();
-            daemon->run(tokens);
+            // NvoVPN: это процесс туннеля AmneziaWG. Вызов run() возвращается, когда туннель остановлен (или не
+            // поднялся), — на этом процесс и завершается. Раньше он шёл дальше и создавал тот же объект, что и
+            // служба приложения: открывал оба её канала (по полусотне слушающих экземпляров рядом с каналами
+            // службы — подключение приложения могло достаться ему), заново настраивал драйвер раздельного
+            // туннелирования и оставался в цикле событий, пока его не завершала система.
+            WindowsDaemonTunnel daemon;
+            return daemon.run(tokens);
         }
     }
 #endif

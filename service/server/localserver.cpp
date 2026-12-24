@@ -80,7 +80,8 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
 
 #ifdef Q_OS_WIN
     // NvoVPN: всё ниже — только для самой службы. Этот же исполняемый файл с параметром «tunneldaemon» работает
-    // процессом туннеля AmneziaWG (см. main.cpp) и тоже создаёт этот объект: ему снимать и завершать нечего.
+    // процессом туннеля AmneziaWG (см. main.cpp). С версии 1.0.6.9 тот процесс этого объекта не создаёт: он
+    // завершается, как только туннель остановлен. Проверка оставлена на случай, если объект снова там окажется.
     if (QCoreApplication::arguments().value(1) != QLatin1String("tunneldaemon")) {
         // tun2socks, оставшийся от прежнего запуска службы, держит адаптер и маршруты в нерабочий туннель.
         Utils::killOwnStaleProcesses(Utils::tun2socksPath());
