@@ -8,7 +8,9 @@
 #include <QObject>
 #include <QSharedPointer>
 #include <QString>
+#include <QTimer>
 
+#include "channelretry.h"
 #include "ipc.h"
 #include "ipcpeer.h"
 #include "ipcsessionwatch.h"
@@ -32,11 +34,6 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
     m_server = QSharedPointer<QLocalServer>(new QLocalServer(this));
     m_server->setSocketOptions(QLocalServer::WorldAccessOption);
 
-    if (!m_server->listen(amnezia::getIpcServiceUrl())) {
-        qDebug() << QString("Unable to start the server: %1.").arg(m_server->errorString());
-        return;
-    }
-
     QObject::connect(m_server.data(), &QLocalServer::newConnection, this, [this]() {
         qDebug() << "LocalServer new connection";
         QLocalSocket *socket = m_server->nextPendingConnection();
@@ -55,11 +52,14 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
         }
     });
 
+    // NvoVPN: каналы открываются с повтором. Раньше при неудаче конструктор выходил сразу: служба оставалась
+    // запущенной, но глухой — приложение получало ошибку службы до её перезапуска, — и вдобавок без всего, что
+    // настраивается ниже (наблюдение за сетью, защита от утечек, уборка за прежним запуском, снятие оставленного
+    // сеанса). Теперь остальное настраивается в любом случае, а канал служба откроет, как только сможет.
+    listenForClients();
+
     // Init Mozilla Wireguard Daemon
-    if (!server.initialize()) {
-        logger.error() << "Failed to initialize the server";
-        return;
-    }
+    openTunnelDaemonChannel();
 
     m_networkWatcher.initialize();
     connect(&m_networkWatcher, &NetworkWatcher::networkChanged, &m_ipcServer, &IpcServer::networkChanged);
@@ -93,6 +93,47 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
         // Прежний обработчик сигнала aboutToQuit убран: объект с демоном к тому моменту был уже удалён.
     }
 #endif
+}
+
+// NvoVPN: открыть канал, по которому приложение командует службой; при неудаче — повтор по таймеру.
+void LocalServer::listenForClients()
+{
+    if (m_server->listen(amnezia::getIpcServiceUrl())) {
+        if (m_clientChannelFailures > 0) {
+            qInfo().noquote() << QString("The application channel is open after %1 failed attempt(s)").arg(m_clientChannelFailures);
+        }
+        m_clientChannelFailures = 0;
+        return;
+    }
+
+    ++m_clientChannelFailures;
+    const int delayMs = channelRetryDelayMs(m_clientChannelFailures);
+    qCritical().noquote() << QString("Unable to open the application channel: %1. The application cannot reach the service; "
+                                     "failed attempts in a row: %2, the next attempt in %3 s")
+                                     .arg(m_server->errorString())
+                                     .arg(m_clientChannelFailures)
+                                     .arg(delayMs / 1000);
+    QTimer::singleShot(delayMs, this, &LocalServer::listenForClients);
+}
+
+// NvoVPN: открыть канал демона туннеля AmneziaWG; при неудаче — повтор по таймеру.
+void LocalServer::openTunnelDaemonChannel()
+{
+    if (server.initialize()) {
+        if (m_daemonChannelFailures > 0) {
+            qInfo().noquote() << QString("The tunnel daemon channel is open after %1 failed attempt(s)").arg(m_daemonChannelFailures);
+        }
+        m_daemonChannelFailures = 0;
+        return;
+    }
+
+    ++m_daemonChannelFailures;
+    const int delayMs = channelRetryDelayMs(m_daemonChannelFailures);
+    qCritical().noquote() << QString("Unable to open the tunnel daemon channel. AmneziaWG cannot be started; "
+                                     "failed attempts in a row: %1, the next attempt in %2 s")
+                                     .arg(m_daemonChannelFailures)
+                                     .arg(delayMs / 1000);
+    QTimer::singleShot(delayMs, this, &LocalServer::openTunnelDaemonChannel);
 }
 
 LocalServer::~LocalServer()

@@ -38,6 +38,11 @@ public:
     ~LocalServer();
     // NvoVPN: снять всё, что приложение оставило в службе (см. ipc/ipcsessionwatch.h).
     void releaseAbandonedSession(const QString &reason);
+    // NvoVPN: открыть каналы службы; при неудаче попытка повторяется по таймеру (см. localserver.cpp).
+    void listenForClients();
+    void openTunnelDaemonChannel();
+    int m_clientChannelFailures = 0;   // неудачных попыток открыть канал приложения подряд
+    int m_daemonChannelFailures = 0;   // то же для канала демона туннеля
     QSharedPointer<QLocalServer> m_server;
     IpcServer m_ipcServer;
     QRemoteObjectHost m_serverNode;
