@@ -23,7 +23,8 @@
 // Поведение Windows, на которое это опирается, измерено 24.12.2026 на Windows 11 26H2: обычная программа
 // подключается к такому каналу для чтения и записи, но создать свой экземпляр не может (ошибка 5); экземпляр,
 // созданный следом так, как это делает Qt, прав канала не меняет; «отключённый» экземпляр подключений не
-// получает; на занятом имени создание с требованием «только первый» завершается ошибкой 5.
+// получает; на занятом имени создание с требованием «только первый» завершается ошибкой 5 (если число
+// экземпляров чужого канала ограничено и исчерпано — ошибкой 231).
 //
 // На macOS и Linux служба не выпускается: там reserve() ничего не делает и возвращает true.
 
@@ -99,9 +100,12 @@ public:
 
         if (m_pipe == INVALID_HANDLE_VALUE) {
             if (error) {
-                *error = createError == ERROR_ACCESS_DENIED
-                        ? QStringLiteral("the channel name is already in use (error 5)")
-                        : QStringLiteral("cannot create the first channel instance, error %1").arg(createError);
+                // Имя занято: ошибка 5 — у канала с этим именем уже есть экземпляры; ошибка 231 — то же, но
+                // число экземпляров у него ограничено и исчерпано.
+                const bool nameInUse = createError == ERROR_ACCESS_DENIED || createError == ERROR_PIPE_BUSY;
+                *error = (nameInUse ? QStringLiteral("the channel name is already in use (error %1)")
+                                    : QStringLiteral("cannot create the first channel instance, error %1"))
+                                 .arg(createError);
             }
             return false;
         }
