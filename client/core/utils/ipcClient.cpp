@@ -13,8 +13,10 @@ IpcClient::IpcClient(QObject *parent) : QObject(parent)
 
 amnezia::ErrorCode IpcClient::serviceFailureCode()
 {
-    return amnezia::ipcForeignChannelSeen() ? amnezia::ErrorCode::AmneziaServiceChannelForeign
-                                            : amnezia::ErrorCode::AmneziaServiceConnectionFailed;
+    // Чужой канал замечает либо приложение (подключение стоит в отказе), либо служба (имя канала процесса занято).
+    const bool processChannelTaken = amnezia::ipcTakeProcessChannelTaken();
+    return (processChannelTaken || amnezia::ipcForeignChannelSeen()) ? amnezia::ErrorCode::AmneziaServiceChannelForeign
+                                                                     : amnezia::ErrorCode::AmneziaServiceConnectionFailed;
 }
 
 IpcClient& IpcClient::Instance()
@@ -43,6 +45,7 @@ QSharedPointer<IpcInterfaceReplica> IpcClient::Interface()
 QSharedPointer<IpcProcessInterfaceReplica> IpcClient::CreatePrivilegedProcess()
 {
     return withInterface([](QSharedPointer<IpcInterfaceReplica> &iface) -> QSharedPointer<IpcProcessInterfaceReplica> {
+        amnezia::ipcNoteProcessChannelTaken(false);     // отметка прошлой попытки к этой не относится
         auto createPrivilegedProcess = iface->createPrivilegedProcess();
         if (!createPrivilegedProcess.waitForFinished()) {
             qCritical() << "Failed to create privileged process";
@@ -54,7 +57,8 @@ QSharedPointer<IpcProcessInterfaceReplica> IpcClient::CreatePrivilegedProcess()
         // отрицательный номер. Раньше приложение всё равно подключалось к каналу с таким «номером» и ждало ответа
         // полминуты.
         if (pid < 0) {
-            qCritical() << "IpcClient::CreatePrivilegedProcess(): the service could not open the process channel";
+            amnezia::ipcNoteProcessChannelTaken(pid == amnezia::ipcProcessChannelNameTaken);
+            qCritical() << "IpcClient::CreatePrivilegedProcess(): the service could not open the process channel, answer" << pid;
             return nullptr;
         }
 

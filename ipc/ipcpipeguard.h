@@ -73,6 +73,7 @@ public:
     bool reserve(const QString &serverName, QString *error = nullptr)
     {
         release();
+        m_nameInUse = false;
 #ifdef Q_OS_WIN
         PSECURITY_DESCRIPTOR descriptor = nullptr;
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(ipcPipeSddl, SDDL_REVISION_1, &descriptor, nullptr)) {
@@ -99,12 +100,12 @@ public:
         LocalFree(descriptor);
 
         if (m_pipe == INVALID_HANDLE_VALUE) {
+            // Имя занято: ошибка 5 — у канала с этим именем уже есть экземпляры; ошибка 231 — то же, но число
+            // экземпляров у него ограничено и исчерпано.
+            m_nameInUse = createError == ERROR_ACCESS_DENIED || createError == ERROR_PIPE_BUSY;
             if (error) {
-                // Имя занято: ошибка 5 — у канала с этим именем уже есть экземпляры; ошибка 231 — то же, но
-                // число экземпляров у него ограничено и исчерпано.
-                const bool nameInUse = createError == ERROR_ACCESS_DENIED || createError == ERROR_PIPE_BUSY;
-                *error = (nameInUse ? QStringLiteral("the channel name is already in use (error %1)")
-                                    : QStringLiteral("cannot create the first channel instance, error %1"))
+                *error = (m_nameInUse ? QStringLiteral("the channel name is already in use (error %1)")
+                                      : QStringLiteral("cannot create the first channel instance, error %1"))
                                  .arg(createError);
             }
             return false;
@@ -123,6 +124,9 @@ public:
 #endif
     }
 
+    // После неудачного reserve(): true — канал с этим именем уже создан кем-то другим.
+    bool nameInUse() const { return m_nameInUse; }
+
     // Закрыть свой экземпляр. Вызывать после QLocalServer::listen(); безвредно, если экземпляра нет.
     void release()
     {
@@ -135,6 +139,7 @@ public:
     }
 
 private:
+    bool m_nameInUse = false;
 #ifdef Q_OS_WIN
     HANDLE m_pipe = INVALID_HANDLE_VALUE;
 #endif

@@ -16,6 +16,11 @@
 
 namespace amnezia {
 
+// NvoVPN: что служба отвечает приложению на createPrivilegedProcess(), когда процесс создать не удалось. Номера
+// процессов положительные.
+constexpr int ipcProcessChannelFailed = -1;        // канал процесса открыть не удалось
+constexpr int ipcProcessChannelNameTaken = -2;     // имя канала процесса занято другой программой (ipcpipeguard.h)
+
 enum PermittedProcess {
     Invalid,
     OpenVPN,

@@ -10,6 +10,8 @@
 namespace {
 // Сколько подключений приложения к каналам службы (во всех потоках) сейчас стоит в отказе «канал не службы».
 QAtomicInt s_foreignConnections;
+// 1 — служба только что ответила, что имя канала процесса занято другой программой.
+QAtomicInt s_processChannelTaken;
 
 #ifdef Q_OS_WIN
 // Способы подключения регистрируются один раз, до первого подключения. Инициализация статической переменной в
@@ -32,6 +34,16 @@ namespace amnezia {
 bool ipcForeignChannelSeen()
 {
     return s_foreignConnections.loadRelaxed() > 0;
+}
+
+void ipcNoteProcessChannelTaken(bool taken)
+{
+    s_processChannelTaken.storeRelaxed(taken ? 1 : 0);
+}
+
+bool ipcTakeProcessChannelTaken()
+{
+    return s_processChannelTaken.fetchAndStoreRelaxed(0) != 0;
 }
 
 QUrl ipcClientUrl(const QString &channelName)

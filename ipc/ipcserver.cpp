@@ -50,12 +50,14 @@ int IpcServer::createPrivilegedProcess()
     QString guardError;
     if (!guard.reserve(amnezia::getIpcProcessUrl(m_localpid), &guardError)) {
         qWarning().noquote() << QString("Unable to open the process channel %1: %2").arg(m_localpid).arg(guardError);
-        return -1;
+        // Приложению сообщается, что имя канала занято: это тот же случай, что чужой канал службы, и человеку
+        // называется та же причина.
+        return guard.nameInUse() ? amnezia::ipcProcessChannelNameTaken : amnezia::ipcProcessChannelFailed;
     }
 
     if (!pd.localServer->listen(amnezia::getIpcProcessUrl(m_localpid))) {
         qDebug() << QString("Unable to start the server: %1.").arg(pd.localServer->errorString());
-        return -1;
+        return amnezia::ipcProcessChannelFailed;
     }
 
     // Make sure any connections are handed to QtRO
