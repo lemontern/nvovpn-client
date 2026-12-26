@@ -12,10 +12,15 @@ import android.os.Build
 import android.os.Handler
 import androidx.core.content.getSystemService
 import kotlin.LazyThreadSafetyMode.NONE
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.amnezia.vpn.util.Log
 
 private const val TAG = "NetworkState"
+private const val BIND_ATTEMPTS = 300
+private const val BIND_RETRY_DELAY = 1000L
 
 class NetworkState(
     private val context: Context,
@@ -23,7 +28,12 @@ class NetworkState(
 ) {
     private var currentNetwork: Network? = null
     private var validated: Boolean = false
-    private var isListenerBound = false
+
+    // Подписка, зарегистрированная в системе сейчас (null — подписки нет).
+    private var activeCallback: NetworkCallback? = null
+
+    // Регистрация, которая ещё идёт: на Android 11 и более ранних она может повторяться до BIND_ATTEMPTS раз.
+    private var registration: Job? = null
 
     private val handler: Handler by lazy(NONE) {
         Handler(context.mainLooper)
@@ -39,7 +49,9 @@ class NetworkState(
             .build()
     }
 
-    private val networkCallback: NetworkCallback by lazy(NONE) {
+    // На каждую регистрацию — свой объект подписки: события объекта, который уже отписан, не должны менять
+    // состояние следующей подписки.
+    private fun newCallback(): NetworkCallback =
         object : NetworkCallback() {
             override fun onAvailable(network: Network) {
                 Log.v(TAG, "onAvailable: $network")
@@ -47,7 +59,7 @@ class NetworkState(
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 Log.v(TAG, "onCapabilitiesChanged: $network, $networkCapabilities")
-                checkNetworkState(network, networkCapabilities)
+                if (activeCallback === this) checkNetworkState(network, networkCapabilities)
             }
 
             private fun checkNetworkState(network: Network, networkCapabilities: NetworkCapabilities) {
@@ -74,44 +86,61 @@ class NetworkState(
                 Log.v(TAG, "onLost: $network")
             }
         }
-    }
 
-    suspend fun bindNetworkListener() {
-        if (isListenerBound) return
+    // Вызывать из главного потока; [scope] тоже должен работать в главном потоке — на нём же приходят события
+    // подписки (handler), поэтому поля класса не требуют блокировок.
+    // Регистрация идёт отдельной задачей: на Android 11 и более ранних она может ждать до BIND_ATTEMPTS секунд, и
+    // раньше это ожидание останавливало обработчик состояний службы, а окончательный отказ завершал процесс
+    // непойманным исключением. Теперь отказ только записывается в журнал: VPN работает, но смену сети служба не
+    // заметит до следующего CONNECTED, когда регистрация повторится.
+    fun bindNetworkListener(scope: CoroutineScope) {
+        if (activeCallback != null || registration?.isActive == true) return
         Log.d(TAG, "Bind network listener")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            connectivityManager.registerBestMatchingNetworkCallback(networkRequest, networkCallback, handler)
-        } else {
-            val numberAttempts = 300
+        registration = scope.launch {
+            val callback = newCallback()
             var attemptCount = 0
-            while(true) {
+            while (true) {
                 try {
-                    connectivityManager.requestNetwork(networkRequest, networkCallback, handler)
-                    break
-                } catch (e: SecurityException) {
-                    Log.e(TAG, "Failed to bind network listener: $e")
-                    // Android 11 bug: https://issuetracker.google.com/issues/175055271
-                    if (e.message?.startsWith("Package android does not belong to") == true) {
-                        if (++attemptCount > numberAttempts) {
-                            throw e
-                        }
-                        delay(1000)
-                        continue
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        connectivityManager.registerBestMatchingNetworkCallback(networkRequest, callback, handler)
                     } else {
-                        throw e
+                        connectivityManager.requestNetwork(networkRequest, callback, handler)
                     }
+                    activeCallback = callback
+                    return@launch
+                } catch (e: SecurityException) {
+                    // Android 11 bug: https://issuetracker.google.com/issues/175055271
+                    val transient = Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+                        e.message?.startsWith("Package android does not belong to") == true
+                    if (!transient || ++attemptCount > BIND_ATTEMPTS) {
+                        Log.e(TAG, "Failed to bind network listener, giving up: $e")
+                        return@launch
+                    }
+                    Log.w(TAG, "Failed to bind network listener (attempt $attemptCount): $e")
+                    // Ожидание стоит в обработчике, а не в теле try: исключение отмены из delay() (отписка,
+                    // остановка службы) соседний обработчик RuntimeException не перехватит.
+                    delay(BIND_RETRY_DELAY)
+                } catch (e: RuntimeException) {
+                    // Например, превышен предел подписок одного приложения.
+                    Log.e(TAG, "Failed to bind network listener, giving up: $e")
+                    return@launch
                 }
             }
         }
-        isListenerBound = true
     }
 
     fun unbindNetworkListener() {
-        if (!isListenerBound) return
+        registration?.cancel()
+        registration = null
+        val callback = activeCallback ?: return
         Log.d(TAG, "Unbind network listener")
-        connectivityManager.unregisterNetworkCallback(networkCallback)
-        isListenerBound = false
+        activeCallback = null
         currentNetwork = null
         validated = false
+        try {
+            connectivityManager.unregisterNetworkCallback(callback)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Network callback was already removed: $e")
+        }
     }
 }

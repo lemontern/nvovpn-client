@@ -346,6 +346,9 @@ open class AmneziaVpnService : VpnService() {
     override fun onDestroy() {
         Log.d(TAG, "Destroy service")
         unregisterBroadcastReceivers()
+        // Отписка от событий сети — здесь, а не в обработчике состояний: главный поток ниже занят до конца
+        // отключения, обработчик до своей отписки не доходит, и подписка оставалась за процессом службы.
+        networkState.unbindNetworkListener()
         runBlocking {
             disconnect("service destroyed")
             disconnectionJob?.join()
@@ -454,7 +457,7 @@ open class AmneziaVpnService : VpnService() {
 
                 when (protocolState) {
                     CONNECTED -> {
-                        networkState.bindNetworkListener()
+                        networkState.bindNetworkListener(mainScope)
                         if (isActivityConnected) launchSendingStatistics()
                         launchTrafficStatsUpdate()
                         onTunnelConnected()
