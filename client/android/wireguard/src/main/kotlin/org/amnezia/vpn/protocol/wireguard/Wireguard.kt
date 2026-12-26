@@ -220,6 +220,10 @@ open class Wireguard : Protocol() {
     override fun stopVpn() {
         if (tunnelHandle == -1) {
             Log.w(TAG, "Tunnel already down")
+            // Туннеля нет, но остановку подтверждаем: её ждёт служба. Иначе отключение, пришедшее раньше, чем туннель
+            // поднялся, висело до срока, и служба останавливалась как после неудачной остановки. Поле state
+            // задаётся в initialize(): если протокол ещё ни разу не запускали, подтверждать нечем.
+            if (isInitialized) state.value = DISCONNECTED
             return
         }
         turnOffVpn()
