@@ -692,9 +692,13 @@ open class AmneziaVpnService : VpnService() {
                     // (ретрансмиты), поэтому смотрим на СООТНОШЕНИЕ rx/tx, а не на факт роста rx.
                     if (dRx >= LIVENESS_ALIVE_RX && dRx * 10 >= dTx) {
                         deadSeconds = 0
-                        failedProbes = 0
                         sessionProven = true
-                        lastProbeMs = SystemClock.elapsedRealtime()   // видим живой трафик — сдвигаем плановый проб
+                        // Видим живой трафик — сдвигаем плановый проб. Но пока есть неудачная проба без повторной,
+                        // счётчикам не верим: назначенную повторную пробу они не отменяют и неудачу не снимают — её
+                        // снимает только удачная проба. На путях VLESS трафик самой пробы идёт по петле внутри
+                        // службы и попадает в оба счётчика: он выглядел бы «живым» и стирал бы первую неудачу,
+                        // так что туннель не объявлялся бы мёртвым никогда.
+                        if (failedProbes == 0) lastProbeMs = SystemClock.elapsedRealtime()
                     } else if (dTx > LIVENESS_DEAD_TX) {
                         deadSeconds += (intervalMs / 1000).toInt()     // шлём, ответа нет
                     }
