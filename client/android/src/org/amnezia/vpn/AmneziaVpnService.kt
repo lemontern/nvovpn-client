@@ -28,6 +28,7 @@ import java.net.URL
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.LazyThreadSafetyMode.NONE
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -231,8 +232,7 @@ open class AmneziaVpnService : VpnService() {
                     }
 
                     Action.DISCONNECT -> {
-                        cancelSwitch("user disconnect")
-                        disconnect()
+                        disconnect("user disconnect")
                     }
 
                     Action.REQUEST_STATUS -> {
@@ -339,7 +339,7 @@ open class AmneziaVpnService : VpnService() {
         Log.d(TAG, "onRevoke")
         // Calls to onRevoke() method may not happen on the main thread of the process
         mainScope.launch {
-            disconnect()
+            disconnect("vpn permission revoked")
         }
     }
 
@@ -347,7 +347,7 @@ open class AmneziaVpnService : VpnService() {
         Log.d(TAG, "Destroy service")
         unregisterBroadcastReceivers()
         runBlocking {
-            disconnect()
+            disconnect("service destroyed")
             disconnectionJob?.join()
         }
         connectionScope.cancel()
@@ -375,7 +375,7 @@ open class AmneziaVpnService : VpnService() {
                 Log.v(TAG, "Broadcast request received: $action")
                 when (action) {
                     ACTION_CONNECT -> connect()
-                    ACTION_DISCONNECT -> disconnect()
+                    ACTION_DISCONNECT -> disconnect("disconnect broadcast")
                     else -> Log.w(TAG, "Unknown action received: $action")
                 }
             }
@@ -796,24 +796,23 @@ open class AmneziaVpnService : VpnService() {
             disconnectForSwitch()
             onError("Соединение потеряно: ни один резервный канал не поднялся. Нажмите «Подключить».")
         } finally {
-            switching = false
-            switchJob = null
+            // Отменённый перебор свои признаки не трогает: их уже сбросил cancelSwitch(), а пока этот перебор
+            // досиживал отмену (проба через туннель не прерывается), мог начаться следующий.
+            if (coroutineContext[Job]?.isCancelled != true) {
+                switching = false
+                switchJob = null
+            }
         }
     }
 
-    // Как disconnect(), но без stopService()/kill процесса по таймауту — посреди свитча служба должна жить.
+    // Снятие туннеля между путями. Сама остановка идёт общей задачей beginDisconnect() и потому переживает отмену
+    // перебора: раньше перебор снимал туннель в своей сопрограмме, и отмена между «состояние = DISCONNECTING»
+    // и stopVpn() оставляла туннель поднятым, а состояние — DISCONNECTING навсегда. Служба посреди перебора
+    // живёт: по сроку её останавливает только отключение не из перебора (см. beginDisconnect()).
     @MainThread
     private suspend fun disconnectForSwitch() {
-        if (isUnknown || isDisconnected) return
-        protocolState.value = DISCONNECTING
-        connectionJob?.cancelAndJoin()
-        connectionJob = null
-        withContext(Dispatchers.IO) { vpnProto?.protocol?.stopVpn() }
-        try {
-            withTimeout(DISCONNECT_TIMEOUT) { protocolState.first { it == DISCONNECTED } }
-        } catch (e: TimeoutCancellationException) {
-            Log.w(TAG, "switch: disconnect timeout (service kept alive)")
-        }
+        beginDisconnect()
+        disconnectionJob?.join()
     }
 
     /**
@@ -928,8 +927,19 @@ open class AmneziaVpnService : VpnService() {
         }
     }
 
+    // Отключение по внешней причине: сообщение приложения, широковещательный запрос (кнопка уведомления), отзыв
+    // разрешения VPN, уничтожение службы. Перебор запасных путей отменяется на всех этих путях: иначе, пока он
+    // сам снимает туннель, запрос терялся (состояние уже DISCONNECTING), а в остальное время перебор принимал
+    // отключение за неудачу пути и поднимал следующий.
     @MainThread
-    private fun disconnect() {
+    private fun disconnect(why: String) {
+        cancelSwitch(why)
+        beginDisconnect()
+    }
+
+    // Одна задача остановки туннеля на оба случая — отключение и перебор путей (disconnectForSwitch()).
+    @MainThread
+    private fun beginDisconnect() {
         if (isUnknown || isDisconnected || protocolState.value == DISCONNECTING) return
 
         Log.d(TAG, "Stop VPN connection")
@@ -949,7 +959,16 @@ open class AmneziaVpnService : VpnService() {
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.w(TAG, "Disconnect timeout")
-                stopService()
+                // Службу по сроку останавливаем, только если туннель снимали насовсем: посреди перебора путей она
+                // должна жить, и новое подключение, начатое за это время, она тоже не должна оборвать.
+                // Оба признака меняются в главном потоке — там же и читаем.
+                mainScope.launch {
+                    if (!switching && protocolState.value == DISCONNECTING) {
+                        stopService()
+                    } else {
+                        Log.w(TAG, "Disconnect timeout: service kept alive (switching=$switching, state=${protocolState.value})")
+                    }
+                }
             }
         }
     }
