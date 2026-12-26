@@ -707,7 +707,7 @@ open class AmneziaVpnService : VpnService() {
                 // Своей сети у устройства нет (лифт, режим полёта, пауза при смене сети): молчание туннеля — не его
                 // вина. Не пробуем и неудач не считаем; вернётся сеть — проверка начнётся заново.
                 if (!hasUnderlyingInternet()) {
-                    if (!deviceOffline) Log.i(TAG, "liveness: the device has no validated network, the tunnel is not judged")
+                    if (!deviceOffline) Log.i(TAG, "liveness: the device has no network, the tunnel is not judged")
                     deviceOffline = true
                     deadSeconds = 0
                     failedProbes = 0
@@ -745,8 +745,11 @@ open class AmneziaVpnService : VpnService() {
         }
     }
 
-    // Есть ли у устройства своя сеть (не VPN), которую система считает рабочей. Пока её нет, молчание туннеля — не
-    // вина пути через VPN. Если узнать не удалось, считаем, что сеть есть: сторожа живости это не выключает.
+    // Есть ли у устройства своя сеть: не VPN, с выходом в интернет и не приостановленная. Пока её нет, молчание
+    // туннеля — не вина пути через VPN. Подтверждения сети системой (NET_CAPABILITY_VALIDATED) не требуем: там, где
+    // проверочный адрес системы недоступен, сети не подтверждаются никогда, и сторож перестал бы судить туннель
+    // вовсе. Случай «сеть значится, но не работает» прикрывает правило двух неудачных проб подряд.
+    // Если узнать не удалось, считаем, что сеть есть: сторожа живости это не выключает.
     @Suppress("DEPRECATION")   // allNetworks: другого способа получить сети сразу, без подписки, нет
     private fun hasUnderlyingInternet(): Boolean = try {
         val cm = getSystemService<ConnectivityManager>()
@@ -754,7 +757,7 @@ open class AmneziaVpnService : VpnService() {
             val caps = cm.getNetworkCapabilities(network)
             caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
         } ?: true
     } catch (e: Exception) {
         Log.w(TAG, "liveness: cannot read the device networks: ${e.javaClass.simpleName}")
