@@ -346,8 +346,8 @@ open class AmneziaVpnService : VpnService() {
     override fun onDestroy() {
         Log.d(TAG, "Destroy service")
         unregisterBroadcastReceivers()
-        // Отписка от событий сети — здесь, а не в обработчике состояний: главный поток ниже занят до конца
-        // отключения, обработчик до своей отписки не доходит, и подписка оставалась за процессом службы.
+        // Отписка от событий сети — здесь, а не только в обработчике состояний: главный поток ниже занят до конца
+        // отключения, и обработчик добирается до своей отписки уже после уничтожения службы, если добирается вовсе.
         networkState.unbindNetworkListener()
         runBlocking {
             disconnect("service destroyed")
@@ -964,7 +964,7 @@ open class AmneziaVpnService : VpnService() {
                 Log.w(TAG, "Disconnect timeout")
                 // Службу по сроку останавливаем, только если туннель снимали насовсем: посреди перебора путей она
                 // должна жить, и новое подключение, начатое за это время, она тоже не должна оборвать.
-                // Оба признака меняются в главном потоке — там же и читаем.
+                // Признак switching меняется только в главном потоке — там и принимаем решение.
                 mainScope.launch {
                     if (!switching && protocolState.value == DISCONNECTING) {
                         stopService()
