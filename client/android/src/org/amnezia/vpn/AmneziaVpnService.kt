@@ -37,6 +37,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -46,6 +47,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.amnezia.vpn.protocol.BadConfigException
 import org.amnezia.vpn.protocol.ProtocolState.CONNECTED
 import org.amnezia.vpn.protocol.ProtocolState.CONNECTING
@@ -99,6 +101,10 @@ private const val LIVENESS_INTERVAL_ON_MS = 1000L
 private const val LIVENESS_INTERVAL_OFF_MS = 15000L
 private const val LIVENESS_IDLE_PROBE_MS = 30000L         // плановый активный проб не реже чем раз в 30с (по настенным часам)
 private const val LIVENESS_PROBE_TIMEOUT_MS = 5000
+// Общий срок на всю пробу — столько, сколько раньше получал один адрес (соединение и ответ).
+private const val LIVENESS_PROBE_TOTAL_MS = 2L * LIVENESS_PROBE_TIMEOUT_MS
+// Через сколько без ответа к пробе подключается следующий адрес.
+private const val LIVENESS_PROBE_STAGGER_MS = 1500L
 private const val LIVENESS_START_DELAY_MS = 3000L
 private const val SWITCH_CONNECT_TIMEOUT_MS = 12000L
 private const val SWITCH_PROBE_DELAY_MS = 2500L
@@ -699,25 +705,62 @@ open class AmneziaVpnService : VpnService() {
         livenessJob = null
     }
 
-    // GET ping-URL через туннель: 2xx/204 — жив. Два URL (разные домены — на случай блока одного).
-    private fun probeTunnel(urls: List<String>): Boolean {
-        for (u in urls) {
-            try {
-                val conn = URL(u).openConnection() as HttpURLConnection
-                conn.connectTimeout = LIVENESS_PROBE_TIMEOUT_MS
-                conn.readTimeout = LIVENESS_PROBE_TIMEOUT_MS
-                conn.instanceFollowRedirects = false
-                conn.useCaches = false
-                conn.setRequestProperty("Cache-Control", "no-cache")
-                val code = conn.responseCode
-                conn.disconnect()
-                if (code in 200..299) return true
-                Log.w(TAG, "probe $u -> HTTP $code")
-            } catch (e: Exception) {
-                Log.w(TAG, "probe $u failed: ${e.javaClass.simpleName}: ${e.message}")
+    // Проба туннеля: GET по ping-адресам до первого ответа 2xx, с общим сроком на ожидание.
+    // Раньше адреса шли строго по очереди, а поиск имени через мёртвый туннель сроком соединения не ограничен: он
+    // ждал 50–75 с на адрес, и обрыв обнаруживался через минуты. Теперь первый адрес спрашивается сразу, каждый
+    // следующий подключается, если за LIVENESS_PROBE_STAGGER_MS ответа нет или предыдущий ответил отказом; на живом
+    // туннеле запросов столько же, сколько было. Блокирующий поиск имени отменить нельзя, поэтому срок стоит на
+    // ожидании: опоздавшие пробы досиживают в своих потоках, их итог уже никто не ждёт.
+    private suspend fun probeTunnel(urls: List<String>): Boolean {
+        if (urls.isEmpty()) return false
+        val results = Channel<Boolean>(urls.size)
+        val probes = mutableListOf<Job>()
+        try {
+            val alive = withTimeoutOrNull(LIVENESS_PROBE_TOTAL_MS) {
+                var started = 0
+                var finished = 0
+                var ok = false
+                while (!ok && finished < urls.size) {
+                    if (started < urls.size) {
+                        val u = urls[started++]
+                        probes += connectionScope.launch { results.trySend(probeUrl(u)) }
+                    }
+                    // Ждём итог любой запущенной пробы; пока запущены не все адреса — не дольше шага.
+                    val result = if (started < urls.size) {
+                        withTimeoutOrNull(LIVENESS_PROBE_STAGGER_MS) { results.receive() }
+                    } else {
+                        results.receive()
+                    }
+                    if (result != null) {
+                        finished++
+                        ok = result
+                    }
+                }
+                ok
             }
+            if (alive == null) Log.w(TAG, "probe: no answer in ${LIVENESS_PROBE_TOTAL_MS}ms")
+            return alive ?: false
+        } finally {
+            // Занятый блокирующим вызовом поток это не прервёт, но не начатая проба уже не начнётся.
+            probes.forEach { it.cancel() }
         }
-        return false
+    }
+
+    // Один GET через туннель: 2xx/204 — жив. Блокирует поток до ответа, ошибки или своих сроков.
+    private fun probeUrl(u: String): Boolean = try {
+        val conn = URL(u).openConnection() as HttpURLConnection
+        conn.connectTimeout = LIVENESS_PROBE_TIMEOUT_MS
+        conn.readTimeout = LIVENESS_PROBE_TIMEOUT_MS
+        conn.instanceFollowRedirects = false
+        conn.useCaches = false
+        conn.setRequestProperty("Cache-Control", "no-cache")
+        val code = conn.responseCode
+        conn.disconnect()
+        if (code !in 200..299) Log.w(TAG, "probe $u -> HTTP $code")
+        code in 200..299
+    } catch (e: Exception) {
+        Log.w(TAG, "probe $u failed: ${e.javaClass.simpleName}: ${e.message}")
+        false
     }
 
     @MainThread
