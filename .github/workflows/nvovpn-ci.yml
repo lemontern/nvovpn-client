@@ -292,6 +292,22 @@ jobs:
           print("OK: AAB не отладочный")
           PY
 
+      - name: 'Проверка: входы сборки ядра xray закреплены (гео-данные и модули Go)'
+        # БЛОКИРУЮЩАЯ. Апстримный build.sh библиотеки amnezia-libxray при каждой сборке брал «самые свежие»
+        # гео-данные и модули Go: версии библиотек шифрования и сети ядра менялись без коммита, а два APK
+        # одного коммита несли разные данные. Теперь всё закреплено в recipes/amnezia-libxray (pins.json,
+        # go.mod, go.sum), и сторож сверяет с ними собранные APK и AAB.
+        # Если шаг покраснел — закрепление перестало действовать (изменился рецепт, апстримный сценарий
+        # или способ сборки). Не заглушать: выяснить, что именно попало в сборку. Обновлять данные и модули
+        # можно только правкой файлов в recipes/amnezia-libxray.
+        run: |
+          set -e
+          APK=$(find deploy/build/client/android-build -name "*.apk" ! -name "*unsigned*" | head -1)
+          test -n "$APK" || { echo "::error::APK не найден — проверять нечего"; exit 1; }
+          python3 deploy/check_android_engine.py "$APK"
+          test -f deploy/build/NvoVPN.aab || { echo "::error::AAB не найден"; exit 1; }
+          python3 deploy/check_android_engine.py deploy/build/NvoVPN.aab
+
       - name: 'Upload APK + AAB'
         uses: actions/upload-artifact@v4
         with:
