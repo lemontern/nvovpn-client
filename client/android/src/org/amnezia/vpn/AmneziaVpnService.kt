@@ -735,6 +735,11 @@ open class AmneziaVpnService : VpnService() {
         if (next.isEmpty() || switchCycles >= SWITCH_MAX_CYCLES) {
             Log.w(TAG, "liveness: no candidates to switch (cycles=$switchCycles)")
             onError("Соединение потеряно, резервных каналов нет")
+            // Туннель признан мёртвым, и сторож живости на этом закончил работу. Оставлять туннель поднятым
+            // нельзя: в системе VPN значился включённым, данные не шли, окно показывало ошибку, а «Подключить» не
+            // действовало — connectToVpn выходит при состоянии CONNECTED. Снимаем туннель, как после неудачи всех
+            // запасных путей в switchTo.
+            beginDisconnect()
             return
         }
         switchJob = mainScope.launch { switchTo(next, phase) }
