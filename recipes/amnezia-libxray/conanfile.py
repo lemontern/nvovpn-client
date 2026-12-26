@@ -4,6 +4,7 @@ from conan.tools.layout import basic_layout
 from conan.errors import ConanException, ConanInvalidConfiguration
 from conan.tools.env import Environment
 
+import filecmp
 import json
 import os
 import re
@@ -18,10 +19,12 @@ class AmneziaLibxray(ConanFile):
     settings = "os", "arch", "compiler"
 
     # NvoVPN: входы сборки закреплены файлами рядом с рецептом (они входят в его ревизию):
-    #   pins.json   — гео-данные для assets/geo: ссылки на конкретные выпуски, суммы, отметка времени;
-    #   geo_main.go — замена main/main.go: строит описания .json из закреплённых .dat, ничего не скачивает.
-    # Апстримный build.sh брал гео-данные «самыми свежими» в день сборки. Обновлять — правкой этих файлов.
-    exports = "pins.json", "geo_main.go"
+    #   pins.json      — гео-данные для assets/geo: ссылки на конкретные выпуски, суммы, отметка времени;
+    #   geo_main.go    — замена main/main.go: строит описания .json из закреплённых .dat, ничего не скачивает;
+    #   go.mod, go.sum — набор модулей Go, из которых собирается библиотека.
+    # Апстримный build.sh брал всё это «самым свежим» в день сборки. Обновлять — правкой этих файлов;
+    # сторож deploy/check_android_engine.py сверяет с ними собранный APK.
+    exports = "pins.json", "geo_main.go", "go.mod", "go.sum"
 
     def configure(self):
         self.settings.rm_safe("compiler.libcxx")
@@ -40,6 +43,14 @@ class AmneziaLibxray(ConanFile):
     def _pins(self):
         with open(os.path.join(self.recipe_folder, "pins.json"), encoding="utf-8") as f:
             return json.load(f)
+
+    def _xmobile_version(self):
+        # gomobile и gobind ставятся той же версии, что golang.org/x/mobile в go.mod: одна версия — в одном месте.
+        with open(os.path.join(self.recipe_folder, "go.mod"), encoding="utf-8") as f:
+            found = re.search(r"^\s*golang\.org/x/mobile\s+(v[0-9A-Za-z.+-]+)\s*$", f.read(), re.MULTILINE)
+        if not found:
+            raise ConanException("go.mod рядом с рецептом не задаёт версию golang.org/x/mobile")
+        return found.group(1)
 
     def source(self):
         get(self, "https://github.com/amnezia-vpn/amnezia-libxray/archive/refs/tags/v1.0.0.zip",
@@ -71,6 +82,7 @@ class AmneziaLibxray(ConanFile):
         # не резолвится «с нуля». При этом в архиве релиза лежит закреплённый go.mod
         # (amnezia-xray-core v1.260206.0), с которым всё скачивается и собирается —
         # проверено локально: go mod download, go build ./... и go vet проходят вчистую.
+        # С правкой 5 вместо файлов релиза подставляются go.mod и go.sum из папки рецепта.
         replace_in_file(self, build_path,
             'prepare_go() {\n'
             '    rm -f go.mod\n'
@@ -79,7 +91,7 @@ class AmneziaLibxray(ConanFile):
             '    go mod tidy\n'
             '}',
             'prepare_go() {\n'
-            '    # NvoVPN: используем go.mod/go.sum из релиза как есть.\n'
+            '    # NvoVPN: go.mod и go.sum не пересоздаём (их подставляет рецепт, см. правку 5).\n'
             '    go mod download\n'
             '}',
         )
@@ -120,9 +132,38 @@ class AmneziaLibxray(ConanFile):
             '}',
         )
 
+        # NvoVPN, правка 5 — набор модулей Go закреплён.
+        # Апстримный сценарий ставил gomobile@latest (gomobile init ставит ещё и gobind@latest) и делал go get
+        # без версий. Это поднимало golang.org/x/mobile, а вслед за ним x/crypto, x/net, x/sys и другие до
+        # последних на день сборки: версии библиотек шифрования и сети ядра менялись без коммита в хранилище.
+        # Теперь go.mod и go.sum берутся из папки рецепта, gomobile и gobind ставятся той же версии, что
+        # golang.org/x/mobile в go.mod, а go get и gomobile init не вызываются.
+        for name in ("go.mod", "go.sum"):
+            shutil.copyfile(os.path.join(self.recipe_folder, name), os.path.join(self.build_folder, name))
+        xmobile = self._xmobile_version()
+        replace_in_file(self, build_path,
+            'prepare_gomobile() {\n'
+            '    go install golang.org/x/mobile/cmd/gomobile@latest\n'
+            '    go get golang.org/x/mobile/cmd/gobind\n'
+            '    export PATH=~/go/bin:$PATH\n'
+            '    gomobile init\n'
+            '    go get -d golang.org/x/mobile/cmd/gomobile\n'
+            '}',
+            'prepare_gomobile() {\n'
+            '    # NvoVPN: версии закреплены, go.mod сборкой не меняется.\n'
+            f'    go install golang.org/x/mobile/cmd/gomobile@{xmobile}\n'
+            f'    go install golang.org/x/mobile/cmd/gobind@{xmobile}\n'
+            '    export PATH="$(go env GOPATH)/bin:$PATH"\n'
+            '}',
+        )
+
     def build(self):
         self._patch_sources()
         self.run("./build.sh android")
+        # Сборка не должна менять набор модулей: изменился go.mod или go.sum — закрепление не сработало.
+        for name in ("go.mod", "go.sum"):
+            if not filecmp.cmp(os.path.join(self.recipe_folder, name), os.path.join(self.build_folder, name), shallow=False):
+                raise ConanException(f"{name} изменился во время сборки: набор модулей Go не закреплён")
         if not os.path.isfile(os.path.join(self.build_folder, "libxray.aar")):
             raise ConanException("libxray.aar не собран")
 
