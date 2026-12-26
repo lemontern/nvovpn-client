@@ -1146,8 +1146,13 @@ open class AmneziaVpnService : VpnService() {
 
             try {
                 withTimeout(DISCONNECT_TIMEOUT) {
-                    // waiting for disconnect state
-                    protocolState.first { it == DISCONNECTED }
+                    // Ждём подтверждения остановки: состояние ушло из DISCONNECTING. После синхронного stopVpn() это
+                    // значит одно из двух: туннель снят (DISCONNECTED) либо состояние уже переписал следующий шаг —
+                    // обработчик состояний запустил отложенное подключение (CONNECTING). Раньше ждали именно
+                    // DISCONNECTED: если следующий шаг успевал первым, задача его уже не видела и ждала весь срок,
+                    // а отложенное подключение ждало её и начиналось на DISCONNECT_TIMEOUT позже. Если остановка
+                    // не подтверждена, состояние остаётся DISCONNECTING и срок срабатывает, как раньше.
+                    protocolState.first { it != DISCONNECTING }
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.w(TAG, "Disconnect timeout")
