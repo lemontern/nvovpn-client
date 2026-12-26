@@ -166,8 +166,9 @@ open class AmneziaVpnService : VpnService() {
     private var switching = false
     // Подключение, пришедшее во время остановки туннеля: ждёт её конца (connectToVpn, обработчик состояний).
     private var pendingConnectConfig: String? = null
-    // Отложенное завершение процесса после stopService(); его отменяет новое подключение (connectToVpn).
-    private var killProcessJob: Job? = null
+    // Туннель не удалось снять, и служба останавливается (ветка срока в beginDisconnect, прерванный перебор путей):
+    // её процесс завершится через STOP_SERVICE_TIMEOUT. Новых подключений такая служба не начинает (connectToVpn).
+    private var stoppingAfterFailedStop = false
     private var switchCycles = 0
     private var currentPath: String? = null
     private var connectStartedMs = 0L
@@ -372,16 +373,15 @@ open class AmneziaVpnService : VpnService() {
     private fun stopService() {
         Log.d(TAG, "Stop service")
         // the coroutine below will be canceled during the onDestroy call
-        killProcessJob?.cancel()
-        killProcessJob = mainScope.launch {
+        mainScope.launch {
             delay(STOP_SERVICE_TIMEOUT)
             Log.w(TAG, "Stop service timeout, kill process")
             Process.killProcess(Process.myPid())
         }
-        // Привязанную службу stopSelf() не уничтожит, а только снимет с неё признак «запущена». Если затем
-        // начнётся новое подключение (оно отменяет завершение процесса), такая служба исчезла бы вместе с окном
-        // приложения. Поэтому привязанной службе достаточно срока выше.
-        if (!isServiceBound) stopSelf()
+        // stopSelf() нужен всегда, и привязанной службе тоже: он снимает признак «запущена». Без него после
+        // завершения процесса система подняла бы службу заново и повторила запуск — VPN вернулся бы после
+        // «Отключить». Признаку isServiceBound здесь верить нельзя: окно при закрытии от службы не отписывается.
+        stopSelf()
     }
 
     private fun registerBroadcastReceivers() {
@@ -894,6 +894,7 @@ open class AmneziaVpnService : VpnService() {
             if (stopFailed && protocolState.value == DISCONNECTING) {
                 Log.w(TAG, "switch: tunnel did not stop, stopping the service")
                 pendingConnectConfig = null
+                stoppingAfterFailedStop = true
                 stopService()
             }
         } finally {
@@ -984,6 +985,13 @@ open class AmneziaVpnService : VpnService() {
     private fun connectToVpn(vpnConfig: String) {
         if (isConnected || protocolState.value == CONNECTING) return
 
+        // Туннель снять не удалось, служба останавливается, её процесс вот-вот завершится: подключение, начатое
+        // сейчас, погибло бы вместе с ним. Следующее «Подключить» придёт уже в новую службу.
+        if (stoppingAfterFailedStop) {
+            Log.w(TAG, "Connect is ignored: the service is stopping after a failed tunnel stop")
+            return
+        }
+
         // Туннель ещё снимают: подключение ждёт конца остановки (обработчик состояний, DISCONNECTED). Раньше оно
         // начиналось сразу и переписывало протокол и задачу подключения, а задача остановки читала эти поля позже:
         // она отменяла уже новое подключение и останавливала новый протокол, а старый туннель при смене протокола
@@ -1020,14 +1028,6 @@ open class AmneziaVpnService : VpnService() {
         parseNvoExtras(config)
         if (!switching) sessionProven = false   // новая попытка, а не перерейс: туннель ещё ничего не показал
         connectStartedMs = SystemClock.elapsedRealtime()
-
-        // Новое подключение отменяет завершение процесса, отложенное в stopService(): иначе процесс завершался
-        // посреди подключения, начатого в эти секунды.
-        killProcessJob?.let { job ->
-            if (job.isActive) Log.i(TAG, "Stop service timeout is cancelled by a new connection")
-            job.cancel()
-            killProcessJob = null
-        }
 
         protocolState.value = CONNECTING
 
@@ -1091,12 +1091,13 @@ open class AmneziaVpnService : VpnService() {
             } catch (e: TimeoutCancellationException) {
                 Log.w(TAG, "Disconnect timeout")
                 // Службу по сроку останавливаем, только если туннель снимали насовсем: посреди перебора путей она
-                // должна жить, и новое подключение, начатое за это время, она тоже не должна оборвать.
-                // Признак switching меняется только в главном потоке — там и принимаем решение.
+                // должна жить. Проверка состояния — на случай, если оно успело смениться, пока решение шло
+                // в главный поток. Признак switching меняется только в главном потоке — там и принимаем решение.
                 mainScope.launch {
                     if (!switching && protocolState.value == DISCONNECTING) {
-                        // Туннель не снялся: отложенное подключение поверх него не запускаем.
+                        // Туннель не снялся: отложенное подключение поверх него не запускаем, новых не начинаем.
                         pendingConnectConfig = null
+                        stoppingAfterFailedStop = true
                         stopService()
                     } else {
                         Log.w(TAG, "Disconnect timeout: service kept alive (switching=$switching, state=${protocolState.value})")
