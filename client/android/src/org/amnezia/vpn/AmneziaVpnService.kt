@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -105,6 +107,9 @@ private const val LIVENESS_PROBE_TIMEOUT_MS = 5000
 private const val LIVENESS_PROBE_TOTAL_MS = 2L * LIVENESS_PROBE_TIMEOUT_MS
 // Через сколько без ответа к пробе подключается следующий адрес.
 private const val LIVENESS_PROBE_STAGGER_MS = 1500L
+// Сколько неудачных проб подряд делают туннель мёртвым и через сколько после неудачи идёт следующая проба.
+private const val LIVENESS_FAILED_PROBES_TO_DEAD = 2
+private const val LIVENESS_RECHECK_MS = 10000L
 private const val LIVENESS_START_DELAY_MS = 3000L
 private const val SWITCH_CONNECT_TIMEOUT_MS = 12000L
 private const val SWITCH_PROBE_DELAY_MS = 2500L
@@ -664,6 +669,9 @@ open class AmneziaVpnService : VpnService() {
             val counters = lastRx >= 0 && lastTx >= 0
             if (!counters) Log.w(TAG, "liveness: UID traffic counters unsupported — probe-only mode")
             var deadSeconds = 0
+            var failedProbes = 0          // неудачных проб подряд
+            var deadReason = ""           // с чего началось подозрение: причина для события tunnel_dead
+            var deviceOffline = false     // у устройства нет своей сети: туннель не пробуем и не судим
             // Активный проб — по НАСТЕННЫМ часам: последний проб был >LIVENESS_IDLE_PROBE_MS назад.
             // (Раньше таймер сбрасывался любым tx-всплеском → тихо-мёртвый туннель, который клиент
             //  безуспешно долбит малым трафиком, мог не пробиться вовсе. Теперь всплески его не сбивают.)
@@ -684,6 +692,7 @@ open class AmneziaVpnService : VpnService() {
                     // (ретрансмиты), поэтому смотрим на СООТНОШЕНИЕ rx/tx, а не на факт роста rx.
                     if (dRx >= LIVENESS_ALIVE_RX && dRx * 10 >= dTx) {
                         deadSeconds = 0
+                        failedProbes = 0
                         sessionProven = true
                         lastProbeMs = SystemClock.elapsedRealtime()   // видим живой трафик — сдвигаем плановый проб
                     } else if (dTx > LIVENESS_DEAD_TX) {
@@ -695,15 +704,61 @@ open class AmneziaVpnService : VpnService() {
                 // Плановый проб (настенные часы): ловит и «тихую смерть» без исходящего трафика.
                 val dueProbe = SystemClock.elapsedRealtime() - lastProbeMs >= LIVENESS_IDLE_PROBE_MS
                 if (!suspect && !dueProbe) continue
+                // Своей сети у устройства нет (лифт, режим полёта, пауза при смене сети): молчание туннеля — не его
+                // вина. Не пробуем и неудач не считаем; вернётся сеть — проверка начнётся заново.
+                if (!hasUnderlyingInternet()) {
+                    if (!deviceOffline) Log.i(TAG, "liveness: the device has no validated network, the tunnel is not judged")
+                    deviceOffline = true
+                    deadSeconds = 0
+                    failedProbes = 0
+                    lastProbeMs = SystemClock.elapsedRealtime()
+                    continue
+                }
+                if (deviceOffline) {
+                    deviceOffline = false
+                    Log.i(TAG, "liveness: the device network is back")
+                }
                 // Подтверждение активным пробом ЧЕРЕЗ туннель (сокет службы не protect()-ится → идёт в tun).
                 lastProbeMs = SystemClock.elapsedRealtime()
-                if (probeTunnel(live.pingUrls)) { deadSeconds = 0; sessionProven = true; continue }
+                if (probeTunnel(live.pingUrls)) { deadSeconds = 0; failedProbes = 0; sessionProven = true; continue }
                 if (!isConnected || switching) continue
-                Log.w(TAG, "liveness: tunnel dead (path=$currentPath, ${if (suspect) "rx_stall" else "probe_fail"})")
-                withContext(Dispatchers.Main.immediate) { onTunnelDead(if (suspect) "rx_stall" else "probe_fail") }
+                // Сеть устройства могла пропасть за время пробы — такая неудача не в счёт.
+                if (!hasUnderlyingInternet()) {
+                    deadSeconds = 0
+                    failedProbes = 0
+                    continue
+                }
+                // Одной неудачной пробы мало: короткий провал связи проваливает и её. Раньше это прощала сама
+                // длительность пробы (минуты); теперь у пробы общий срок, поэтому туннель считается мёртвым после
+                // LIVENESS_FAILED_PROBES_TO_DEAD неудач подряд, а следующая проба идёт через LIVENESS_RECHECK_MS.
+                if (failedProbes == 0) deadReason = if (suspect) "rx_stall" else "probe_fail"
+                if (++failedProbes < LIVENESS_FAILED_PROBES_TO_DEAD) {
+                    Log.i(TAG, "liveness: probe failed ($failedProbes of $LIVENESS_FAILED_PROBES_TO_DEAD), next probe in ${LIVENESS_RECHECK_MS}ms")
+                    deadSeconds = 0
+                    lastProbeMs = SystemClock.elapsedRealtime() - LIVENESS_IDLE_PROBE_MS + LIVENESS_RECHECK_MS
+                    continue
+                }
+                Log.w(TAG, "liveness: tunnel dead (path=$currentPath, $deadReason)")
+                withContext(Dispatchers.Main.immediate) { onTunnelDead(deadReason) }
                 return@launch
             }
         }
+    }
+
+    // Есть ли у устройства своя сеть (не VPN), которую система считает рабочей. Пока её нет, молчание туннеля — не
+    // вина пути через VPN. Если узнать не удалось, считаем, что сеть есть: сторожа живости это не выключает.
+    @Suppress("DEPRECATION")   // allNetworks: другого способа получить сети сразу, без подписки, нет
+    private fun hasUnderlyingInternet(): Boolean = try {
+        val cm = getSystemService<ConnectivityManager>()
+        cm?.allNetworks?.any { network ->
+            val caps = cm.getNetworkCapabilities(network)
+            caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } ?: true
+    } catch (e: Exception) {
+        Log.w(TAG, "liveness: cannot read the device networks: ${e.javaClass.simpleName}")
+        true
     }
 
     @MainThread
