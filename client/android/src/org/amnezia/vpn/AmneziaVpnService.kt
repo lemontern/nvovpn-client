@@ -158,6 +158,8 @@ open class AmneziaVpnService : VpnService() {
     private var livenessJob: Job? = null
     private var switchJob: Job? = null
     private var switching = false
+    // Подключение, пришедшее во время остановки туннеля: ждёт её конца (connectToVpn, обработчик состояний).
+    private var pendingConnectConfig: String? = null
     private var switchCycles = 0
     private var currentPath: String? = null
     private var connectStartedMs = 0L
@@ -443,6 +445,10 @@ open class AmneziaVpnService : VpnService() {
             protocolState.drop(1).collect { protocolState ->
                 Log.d(TAG, "Protocol state changed: $protocolState")
 
+                // Туннель снят, а за время остановки пришло подключение: начинаем его сразу и не объявляем
+                // «отключено» ни приложению, ни уведомлению — для человека это одно действие.
+                if (protocolState == DISCONNECTED && startPendingConnect()) return@collect
+
                 serviceNotification.updateNotification(serverName, vpnProto?.label, protocolState)
 
                 clientMessengers.send {
@@ -464,11 +470,7 @@ open class AmneziaVpnService : VpnService() {
                     }
 
                     DISCONNECTED -> {
-                        networkState.unbindNetworkListener()
-                        stopTrafficStatsUpdateJob()
-                        stopSendingStatistics()
-                        stopLivenessJob()
-                        reconnectingAfterNetworkChange = false
+                        cleanUpAfterTunnel()
                         if (!isServiceBound && !switching) stopService()
                     }
 
@@ -489,6 +491,30 @@ open class AmneziaVpnService : VpnService() {
                 }
             }
         }
+    }
+
+    // Уборка за снятым туннелем: ветка DISCONNECTED обработчика состояний и запуск отложенного подключения.
+    @MainThread
+    private fun cleanUpAfterTunnel() {
+        networkState.unbindNetworkListener()
+        stopTrafficStatsUpdateJob()
+        stopSendingStatistics()
+        stopLivenessJob()
+        reconnectingAfterNetworkChange = false
+    }
+
+    // Запускает подключение, отложенное на время остановки туннеля. true — подключение пошло (состояние CONNECTING);
+    // false — отложенного нет либо оно сразу не удалось, и состояние DISCONNECTED надо обработать как обычно.
+    @MainThread
+    private fun startPendingConnect(): Boolean {
+        val config = pendingConnectConfig ?: return false
+        pendingConnectConfig = null
+        Log.i(TAG, "Start the deferred connection")
+        // Запрос мог прийти и посреди перебора путей (запуск службы, широковещательный запрос): он важнее перебора.
+        cancelSwitch("deferred connect")
+        cleanUpAfterTunnel()
+        connectToVpn(config)
+        return protocolState.value == CONNECTING
     }
 
     @MainThread
@@ -886,6 +912,17 @@ open class AmneziaVpnService : VpnService() {
     private fun connectToVpn(vpnConfig: String) {
         if (isConnected || protocolState.value == CONNECTING) return
 
+        // Туннель ещё снимают: подключение ждёт конца остановки (обработчик состояний, DISCONNECTED). Раньше оно
+        // начиналось сразу и переписывало протокол и задачу подключения, а задача остановки читала эти поля позже:
+        // она отменяла уже новое подключение и останавливала новый протокол, а старый туннель при смене протокола
+        // оставался поднятым. Из нескольких запросов выполняется последний.
+        if (protocolState.value == DISCONNECTING) {
+            Log.i(TAG, "Connect is deferred until the tunnel is stopped")
+            pendingConnectConfig = vpnConfig
+            return
+        }
+        pendingConnectConfig = null
+
         Log.d(TAG, "Start VPN connection")
 
         val config = parseConfigToJson(vpnConfig)
@@ -919,11 +956,13 @@ open class AmneziaVpnService : VpnService() {
             return
         }
 
+        // Что ждать и что запускать, фиксируем здесь, в главном потоке: поля к моменту исполнения могут измениться.
+        val stopJob = disconnectionJob
+        val protoToStart = vpnProto
         connectionJob = connectionScope.launch {
-            disconnectionJob?.join()
-            disconnectionJob = null
+            stopJob?.join()
 
-            vpnProto?.protocol?.let { protocol ->
+            protoToStart?.protocol?.let { protocol ->
                 protocol.initialize(applicationContext, protocolState, ::onError)
                 protocol.startVpn(config, Builder(), ::protect)
             }
@@ -936,6 +975,10 @@ open class AmneziaVpnService : VpnService() {
     // отключение за неудачу пути и поднимал следующий.
     @MainThread
     private fun disconnect(why: String) {
+        if (pendingConnectConfig != null) {
+            Log.i(TAG, "Deferred connection dropped: $why")
+            pendingConnectConfig = null
+        }
         cancelSwitch(why)
         beginDisconnect()
     }
@@ -949,11 +992,16 @@ open class AmneziaVpnService : VpnService() {
 
         protocolState.value = DISCONNECTING
 
-        disconnectionJob = connectionScope.launch {
-            connectionJob?.cancelAndJoin()
-            connectionJob = null
+        // Что останавливать, фиксируем здесь, в главном потоке: когда задача дойдёт до дела, поля могут описывать
+        // уже следующее подключение.
+        val jobToCancel = connectionJob
+        val protoToStop = vpnProto
+        connectionJob = null
 
-            vpnProto?.protocol?.stopVpn()
+        disconnectionJob = connectionScope.launch {
+            jobToCancel?.cancelAndJoin()
+
+            protoToStop?.protocol?.stopVpn()
 
             try {
                 withTimeout(DISCONNECT_TIMEOUT) {
@@ -967,6 +1015,8 @@ open class AmneziaVpnService : VpnService() {
                 // Признак switching меняется только в главном потоке — там и принимаем решение.
                 mainScope.launch {
                     if (!switching && protocolState.value == DISCONNECTING) {
+                        // Туннель не снялся: отложенное подключение поверх него не запускаем.
+                        pendingConnectConfig = null
                         stopService()
                     } else {
                         Log.w(TAG, "Disconnect timeout: service kept alive (switching=$switching, state=${protocolState.value})")
