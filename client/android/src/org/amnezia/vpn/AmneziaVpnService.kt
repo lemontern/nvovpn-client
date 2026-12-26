@@ -814,7 +814,6 @@ open class AmneziaVpnService : VpnService() {
         stopLivenessJob()
         clientMessengers.send { ServiceEvent.PROTO_SWITCHING.packToMessage { putString(MSG_PATH, currentPath ?: "") } }
         val live = nvoLiveness
-        var stopFailed = false
         try {
             for (c in cands) {
                 val started = SystemClock.elapsedRealtime()
@@ -822,7 +821,6 @@ open class AmneziaVpnService : VpnService() {
                 disconnectForSwitch()
                 if (!isDisconnected) {
                     Log.w(TAG, "switch: tunnel did not stop, abort")
-                    stopFailed = true
                     break
                 }
                 // За время остановки пришёл запрос на подключение (он отложен, см. connectToVpn): он важнее перебора.
@@ -888,10 +886,11 @@ open class AmneziaVpnService : VpnService() {
             })
             disconnectForSwitch()
             onError("Соединение потеряно: ни один резервный канал не поднялся. Нажмите «Подключить».")
-            // Туннель так и не снялся: stopVpn вернулся, а состояние DISCONNECTED не пришло. Дальше — как при таком же
+            // Туннель так и не снялся: stopVpn вернулся, а состояние DISCONNECTED не пришло — после прерванного
+            // перебора либо после последней остановки, когда не поднялся ни один путь. Дальше — как при таком же
             // исходе обычного отключения: останавливаем службу. Иначе состояние остаётся DISCONNECTING, и ни
             // «Отключить», ни «Подключить» уже ничего не делают.
-            if (stopFailed && protocolState.value == DISCONNECTING) {
+            if (protocolState.value == DISCONNECTING) {
                 Log.w(TAG, "switch: tunnel did not stop, stopping the service")
                 pendingConnectConfig = null
                 stoppingAfterFailedStop = true
