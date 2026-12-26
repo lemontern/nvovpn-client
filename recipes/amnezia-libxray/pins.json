@@ -1,0 +1,19 @@
+{
+  "geo": {
+    "timestamp": "1798180379",
+    "files": {
+      "geosite.dat": {
+        "url": "https://github.com/v2fly/domain-list-community/releases/download/20261225063247/dlc.dat",
+        "sha256": "9a60e8efd815e15e9a66680877410e1e051658424f2d47992c5e81e3ef409cff"
+      },
+      "geoip.dat": {
+        "url": "https://github.com/v2fly/geoip/releases/download/202612050636/geoip.dat",
+        "sha256": "abfb82e23d03573848fd58c2504813a95ad409abec6e2b234f287a69bae54579"
+      }
+    },
+    "derived": {
+      "geosite.json": "b7d17c6b3de17fa7f09a2bca3460e1aae364ccde474be65c4cf0bc5a6ea4be6e",
+      "geoip.json": "9cb78e19f47dc7a1490f1fb114e9bbf88edab7c77345ff3abdf3fd5d4bbcaccb"
+    }
+  }
+}
