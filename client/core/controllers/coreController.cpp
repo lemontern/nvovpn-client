@@ -42,6 +42,14 @@ namespace {
     // Детектор «мёртвого туннеля»: пауза после «Подключено» перед активной пробой живости.
     constexpr int kTunnelProbeDelayMs = 2500;
 
+#if defined(Q_OS_ANDROID)
+    // 28.12.2026, Android: сколько ждать рукопожатия AmneziaWG, если сервер не подсказал срок (awg_watchdog_ms).
+    // Первое рукопожатие служба замечает за 0,2–1,5 с; если оно потерялось, протокол повторяет его через 5,0–5,33 с,
+    // и ответ виден к 5,4–7,5 с от начала подключения в службе. Прежние 3 с повторной попытки не дожидались вовсе:
+    // рабочий туннель снимался, и приложение уходило на VLESS.
+    constexpr int kAndroidAwgWatchdogMs = 8000;
+#endif
+
     // Сколько нод подряд можно молча сменить в «Авто», если туннель встаёт мёртвым, и через сколько
     // счётчик забывается (сеть у человека могла измениться — новая попытка должна получить свои две).
     constexpr int kDeadTunnelMaxRetries = 2;
@@ -409,7 +417,7 @@ void CoreController::initControllers()
             m_sessionSentinel->disarm();
         }
         if (m_connectionUiController->isConnected()) {
-            m_stealthWatchdog->stop();
+            stopAwgWatch();
             m_nvoApiController->clearAutoConnectFlag();   // успешно подключились — «авто-старт» больше не в силе
             m_nvoApiController->notifyConnected();        // awg встал → снять «память» провала (снова awg-first)
             m_nvoApiController->reportTunnelUp();         // 11.12.2026: время подъёма для события tunnel_up (уйдёт после пробы)
@@ -425,7 +433,7 @@ void CoreController::initControllers()
                 }
             });
         } else if (m_stealthWatchdog->isActive() && !m_connectionUiController->isConnectionInProgress()) {
-            m_stealthWatchdog->stop();
+            stopAwgWatch();
             // Туннель не поднялся вообще (нода недоступна/конфиг битый) — маршрут системы не захвачен,
             // сеть жива, можно запрашивать VLESS сразу, без разрыва.
             m_nvoApiController->connectViaStealthFallback();
@@ -482,7 +490,7 @@ void CoreController::initControllers()
     connect(m_connectionUiController, &ConnectionUiController::userCloseRequested, m_nvoApiController,
             &NvoApiController::cancelConnectAttempt);
     connect(m_nvoApiController, &NvoApiController::connectGenerationChanged, this, [this]() {
-        m_stealthWatchdog->stop();
+        stopAwgWatch();
         m_stealthFallbackPending = false;
         m_recoveryChain = false;
         m_awgTunnelWasUp = false;   // прежний туннель к новой попытке не относится; обрывом его снятие считать нельзя
@@ -514,7 +522,7 @@ void CoreController::initControllers()
 #endif
     connect(m_nvoApiController, &NvoApiController::configReady, this,
             [this](const QString &config, int, const QString &, const QString &, const QString &) {
-                m_stealthWatchdog->stop();
+                stopAwgWatch();
                 // Пришёл свежий конфиг — отложенный (ещё не ушедший) фолбек больше не актуален.
                 m_stealthFallbackPending = false;
                 // 12.12.2026: новая попытка (нажатие, запасной путь, другой сервер) отменяет то, чем был занят сторож
@@ -550,7 +558,21 @@ void CoreController::initControllers()
                             m_stealthWatchdog->setInterval(hint >= 1000 && hint <= 30000 ? hint : 3000);
                         }
 #endif
+#if defined(Q_OS_ANDROID)
+                        // 28.12.2026: на Android срок идёт не от этой строки, а от момента, когда служба сообщила
+                        // «подключается». Между ними — системные окна разрешений (VPN, уведомления), которые человек
+                        // читает сколько угодно, и запуск процесса службы. Раньше 3 с истекали прямо в окне
+                        // разрешения: первое подключение новой установки уходило на VLESS, не начав AmneziaWG.
+                        // Срок — подсказка сервера, как на macOS; нет подсказки — kAndroidAwgWatchdogMs.
+                        {
+                            const int hint = m_nvoApiController->awgWatchdogHintMs();
+                            m_awgWatchFromHint = hint >= 1000 && hint <= 30000;
+                            m_stealthWatchdog->setInterval(m_awgWatchFromHint ? hint : kAndroidAwgWatchdogMs);
+                        }
+                        m_awgWatchAwaitsService = true;
+#else
                         m_stealthWatchdog->start();
+#endif
                     }
                 }
             });
@@ -724,7 +746,7 @@ void CoreController::initSessionSentinel()
             return;
         }
         qInfo() << "Сторож живости: проба сквозь туннель молчит — снимаем туннель и проверяем связь обычной сетью";
-        m_stealthWatchdog->stop();
+        stopAwgWatch();
         m_stealthFallbackPending = true;   // состояния от снятия туннеля — не обрыв и не ручное отключение
         m_connectionUiController->closeConnection();
     });
@@ -954,12 +976,20 @@ void CoreController::initReconnectWatch()
 // поэтому запрос за VLESS-конфигом ушёл бы в чёрную дыру (проверено дампом: POST ретрансмитился
 // 10 раз без единого ответа). Сначала рвём туннель — маршрут возвращается на физический интерфейс
 // за ~1 сек — и только потом идём на бэкенд.
+// Снять сторожа рукопожатия AmneziaWG целиком: и идущий срок, и отметку «срок начнётся, когда служба сообщит
+// „подключается“» (она бывает только на Android, см. configReady).
+void CoreController::stopAwgWatch()
+{
+    m_stealthWatchdog->stop();
+    m_awgWatchAwaitsService = false;
+}
+
 void CoreController::startStealthFallback()
 {
     if (m_stealthFallbackPending) {
         return;
     }
-    m_stealthWatchdog->stop();
+    stopAwgWatch();
     m_stealthFallbackPending = true;
 
     m_connectionUiController->closeConnection();
@@ -985,7 +1015,7 @@ void CoreController::startPathFallback()
     if (m_stealthFallbackPending) {
         return;
     }
-    m_stealthWatchdog->stop();
+    stopAwgWatch();
     m_stealthFallbackPending = true;   // состояния от снятия туннеля — не обрыв и не повод для второго перехода
 
     m_connectionUiController->closeConnection();
@@ -1019,7 +1049,7 @@ void CoreController::initAndroidController()
     // (иначе разрыв мёртвого awg он принял бы за обрыв и запустил бы свой фолбек параллельно),
     // а по успеху — запоминает путь (липкое «только CDN» для сервера) и показывает бейдж маскировки.
     connect(AndroidController::instance(), &AndroidController::protoSwitching, this, [this]() {
-        m_stealthWatchdog->stop();
+        stopAwgWatch();
         m_nvoApiController->noteProtoSwitching();
     });
     connect(AndroidController::instance(), &AndroidController::protoSwitched, this,
@@ -1028,6 +1058,24 @@ void CoreController::initAndroidController()
                 m_nvoApiController->noteProtoSwitched(path, serverId);
                 m_nvoApiController->clearAutoConnectFlag();
             });
+    // 28.12.2026: сторож рукопожатия AmneziaWG взводит только «подключается» от службы — то есть момент, когда она
+    // получила конфиг и начала поднимать туннель. Ничто другое его не взводит. «Отключено» или «ошибка», пришедшие
+    // раньше, на VLESS не ведут (ветка явного сбоя требует идущего срока) и отметку не снимают: если служба после
+    // этого всё же начнёт подключение, срок пойдёт с этого места.
+    connect(AndroidController::instance(), &AndroidController::vpnStateChanged, this,
+            [this](AndroidController::ConnectionState state) {
+                if (state != AndroidController::ConnectionState::CONNECTING || !m_awgWatchAwaitsService) {
+                    return;
+                }
+                m_awgWatchAwaitsService = false;
+                m_stealthWatchdog->start();
+                qInfo() << "Сторож рукопожатия AmneziaWG взведён: срок" << m_stealthWatchdog->interval() << "мс,"
+                        << (m_awgWatchFromHint ? "подсказка сервера" : "значение по умолчанию");
+            });
+    // Человек отказал в разрешении VPN: попытка закончена, сторожить нечего.
+    connect(AndroidController::instance(), &AndroidController::vpnPermissionRejected, this, [this]() {
+        m_awgWatchAwaitsService = false;
+    });
 
     if (m_engine) {
         m_engine->addImageProvider(QLatin1String("installedAppImage"), new InstalledAppsImageProvider);

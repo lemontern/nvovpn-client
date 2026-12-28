@@ -241,6 +241,11 @@ private:
 
     // Маскировка: watchdog AWG→VLESS. Если AWG не поднялся (нет handshake) за таймаут — фолбек на VLESS.
     QTimer* m_stealthWatchdog = nullptr;
+    // Android: попытка AmneziaWG в режиме «авто» начата, но срок сторожа ещё не идёт — он начнётся, когда служба
+    // сообщит «подключается». На остальных платформах отметка не ставится.
+    bool m_awgWatchAwaitsService = false;
+    // Android: срок сторожа взят из подсказки сервера (иначе — значение по умолчанию); нужно для строки журнала.
+    bool m_awgWatchFromHint = false;
     // Фолбек уже запущен: туннель рвём, ждём возврата маршрута, запрос за VLESS-конфигом ещё не ушёл.
     // Флаг защищает от повторного входа (разрыв сам порождает connectionStateChanged).
     bool m_stealthFallbackPending = false;
@@ -252,6 +257,7 @@ private:
     // не устроил бесконечную карусель серверов.
     int m_deadTunnelRetries = 0;
     QDateTime m_deadTunnelRetryAt;   // когда меняли ноду последний раз (через 5 мин счётчик забывается)
+    void stopAwgWatch();        // снять сторожа рукопожатия AmneziaWG: срок и отметку ожидания службы
     void startStealthFallback();
     void startPathFallback();   // 11.12.2026: VLESS «подключён», данные не идут — следующий путь того же сервера
     // Туннель «подключён», а данные не идут: следующий путь, следующий сервер («Авто») либо честный статус.
