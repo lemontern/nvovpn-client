@@ -13,6 +13,7 @@
 #include <QRemoteObjectNode>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 
 #include <limits>
 
@@ -29,6 +30,14 @@
 #endif
 
 
+namespace {
+// NvoVPN (D-12): сколько каналов процессов служба держит одновременно. Приложению нужен один (tun2socks на время
+// подключения по VLESS), при переподключении ненадолго два.
+constexpr int kMaxProcessChannels = 16;
+// Сколько ждать подключения приложения к только что открытому каналу. Оно подключается сразу, за миллисекунды.
+constexpr int kProcessChannelClientWaitMs = 30000;
+} // namespace
+
 IpcServer::IpcServer(QObject *parent) : IpcInterfaceSource(parent)
 {
     connect(&m_pingHelper, &PingHelper::connectionLose, this, &IpcServer::connectionLose);
@@ -39,6 +48,15 @@ int IpcServer::createPrivilegedProcess()
 #ifdef MZ_DEBUG
     qDebug() << "IpcServer::createPrivilegedProcess";
 #endif
+
+    // NvoVPN (D-12): предел числа каналов. Раньше записи о каналах не удалялись никогда и предела не было: каждая
+    // просьба оставляла в службе слушателя, узел удалённых объектов и объект процесса до её перезапуска. Просьбами
+    // подряд можно было исчерпать память и описатели службы — и VPN на машине вместе с ней. Теперь закрытые каналы
+    // убираются (см. releaseProcessChannel), а лишняя просьба получает отказ.
+    if (m_processes.size() >= kMaxProcessChannels) {
+        qWarning() << "Too many process channels are open:" << m_processes.size();
+        return amnezia::ipcProcessChannelFailed;
+    }
 
     // NvoVPN (D-12): номер канала процесса — случайный. Раньше номера шли подряд (1, 2, 3…), и имя следующего
     // канала было известно заранее: посторонняя программа могла занять его раньше службы, и тогда процесс не
@@ -78,7 +96,7 @@ int IpcServer::createPrivilegedProcess()
     }
 
     // Make sure any connections are handed to QtRO
-    QObject::connect(pd.localServer.data(), &QLocalServer::newConnection, this, [pd]() {
+    QObject::connect(pd.localServer.data(), &QLocalServer::newConnection, this, [this, pd, processId]() {
         qDebug() << "IpcServer new connection";
         QLocalSocket *socket = pd.localServer->nextPendingConnection();
         // 01.10.2026 (аудит D-12): каналы привилегированных процессов — тоже только для нашего NvoVPN.exe.
@@ -88,6 +106,12 @@ int IpcServer::createPrivilegedProcess()
             return;
         }
         amnezia::IpcSessionWatch::instance().clientConnected(socket, amnezia::ipcPeerProcessId(socket));
+        // NvoVPN (D-12): канал обслуживает одно подключение. Закрылось оно — процессом больше никто не управляет:
+        // останавливаем его, если он ещё работает, и убираем канал. Уборка отложена до возврата в цикл событий:
+        // удалять узел удалённых объектов прямо из сигнала его же соединения нельзя.
+        QObject::connect(socket, &QLocalSocket::disconnected, this, [this, processId]() {
+            QMetaObject::invokeMethod(this, [this, processId]() { releaseProcessChannel(processId); }, Qt::QueuedConnection);
+        });
         if (pd.serverNode) {
             pd.serverNode->addHostSideConnection(socket);
             pd.serverNode->enableRemoting(pd.ipcProcess.data());
@@ -105,9 +129,48 @@ int IpcServer::createPrivilegedProcess()
 
     QObject::connect(pd.serverNode.data(), &QRemoteObjectHost::destroyed, this, [pd]() { qDebug() << "QRemoteObjectHost::destroyed"; });
 
+    // NvoVPN (D-12): приложение так и не подключилось к каналу — убираем его. После первого принятого подключения
+    // канал уже не слушает, по этому и видно, что подключение было. Срок привязан к слушателю: если канал убрали
+    // раньше, он не сработает.
+    QLocalServer *waitingListener = pd.localServer.data();
+    QTimer::singleShot(kProcessChannelClientWaitMs, waitingListener, [this, processId, waitingListener]() {
+        if (waitingListener->isListening()) {
+            qWarning() << "No application has connected to the process channel" << processId << "- closing it";
+            releaseProcessChannel(processId);
+        }
+    });
+
     m_processes.insert(processId, pd);
 
     return processId;
+}
+
+// NvoVPN (D-12): убрать канал процесса. Вызывается из цикла событий (не из сигналов объектов канала), когда
+// подключение приложения к каналу закрылось либо так и не пришло. Повторный вызов для того же номера ничего не делает.
+void IpcServer::releaseProcessChannel(int processId)
+{
+    const auto it = m_processes.find(processId);
+    if (it == m_processes.end()) {
+        return;
+    }
+    ProcessDescriptor pd = it.value();
+    m_processes.erase(it);
+
+    // Процесс, который приложение оставило работать, держит сетевой адаптер: завершаем и ждём его выхода.
+    if (pd.ipcProcess) {
+        pd.ipcProcess->stopAbandoned();
+    }
+    if (pd.localServer) {
+        pd.localServer->close();
+        // В замыканиях этих связей лежат копии описателя: пока связи целы, объекты канала не освободятся.
+        QObject::disconnect(pd.localServer.data(), nullptr, this, nullptr);
+    }
+    if (pd.serverNode) {
+        QObject::disconnect(pd.serverNode.data(), nullptr, this, nullptr);
+    }
+    qDebug() << "IpcServer: the process channel" << processId << "is closed, channels left:" << m_processes.size();
+    // Последняя ссылка на объекты канала — pd; они удаляются при выходе отсюда: слушатель (с ним соединение),
+    // затем узел удалённых объектов, затем объект процесса — в порядке, обратном объявлению полей описателя.
 }
 
 void IpcServer::stopAbandonedProcesses()

@@ -50,6 +50,8 @@ public:
     virtual bool stopNetworkCheck() override;
 
 private:
+    // NvoVPN (D-12): убрать канал процесса и его объекты (см. createPrivilegedProcess).
+    void releaseProcessChannel(int processId);
 
     struct ProcessDescriptor {
         ProcessDescriptor (QObject *parent = nullptr) {
