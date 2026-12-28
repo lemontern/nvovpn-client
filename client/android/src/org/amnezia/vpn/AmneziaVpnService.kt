@@ -80,6 +80,7 @@ const val MSG_VPN_CONFIG = "VPN_CONFIG"
 const val MSG_ERROR = "ERROR"
 const val MSG_SAVE_LOGS = "SAVE_LOGS"
 const val MSG_CLIENT_NAME = "CLIENT_NAME"
+const val MSG_SEND_STATE = "SEND_STATE"
 
 const val AFTER_PERMISSION_CHECK = "AFTER_PERMISSION_CHECK"
 private const val PREFS_CONFIG_KEY = "LAST_CONF"
@@ -232,6 +233,26 @@ open class AmneziaVpnService : VpnService() {
                         val messenger = IpcMessenger(msg.replyTo, clientName)
                         clientMessengers[msg.replyTo] = messenger
                         Log.d(TAG, "Messenger client '$clientName' was registered")
+                        // Клиент просит текущее состояние вместе с регистрацией. Так делает окно, которое запустило
+                        // службу с конфигом и только потом к ней привязалось: всё, что служба объявила до этой
+                        // строки, ему не досталось — рассылка идёт только зарегистрированным, и «подключено»,
+                        // объявленное раньше регистрации, окно не узнало бы никогда. Регистрация и снимок — один
+                        // проход обработчика на главном потоке; сборщик состояний работает на нём же, поэтому
+                        // между ними ничего не вклинится: смена состояния либо уже в снимке, либо уйдёт рассылкой
+                        // после. Если значение сменилось, а сборщик его ещё не разослал, клиент получит его дважды —
+                        // повтор одинакового состояния он отбрасывает сам.
+                        if (msg.data.getBoolean(MSG_SEND_STATE, false)) {
+                            val state = protocolState.value
+                            // Снимок не говорит того, чего не скажет рассылка. Пока стоит отложенное подключение,
+                            // служба снимает прежний туннель, чтобы сразу начать новый, и «отключено» клиентам не
+                            // объявляет (см. обработчик состояний): клиент дождётся «подключается» рассылкой.
+                            val stoppingForPendingConnect = pendingConnectConfig != null &&
+                                (state == DISCONNECTING || state == DISCONNECTED)
+                            if (state != UNKNOWN && !stoppingForPendingConnect) {
+                                Log.d(TAG, "Send current state to '$clientName': $state")
+                                messenger.send { ServiceEvent.STATUS_CHANGED.packToMessage { putStatus(state) } }
+                            }
+                        }
                         if (clientName == ACTIVITY_MESSENGER_NAME && isConnected) launchSendingStatistics()
                     }
 

@@ -87,6 +87,11 @@ class AmneziaActivity : QtActivity() {
     private var isWaitingStatus = true
     private var isServiceConnected = false
     private var isInBoundState = false
+    // Служба запущена с конфигом раньше, чем приложение в ней зарегистрировалось: при регистрации просим текущее
+    // состояние, иначе объявленное до регистрации потеряется (см. обработчик REGISTER_CLIENT в службе).
+    private var requestStateOnRegister = false
+    // Последнее состояние, переданное приложению по этой привязке и в этой попытке подключения.
+    private var lastStateSentToQt: ProtocolState? = null
     private var notificationStateReceiver: BroadcastReceiver? = null
     private lateinit var vpnServiceMessenger: IpcMessenger
     private var pfd: ParcelFileDescriptor? = null
@@ -116,7 +121,15 @@ class AmneziaActivity : QtActivity() {
                     ServiceEvent.STATUS_CHANGED -> {
                         msg.data?.getStatus()?.let { (state) ->
                             Log.d(TAG, "Handle protocol state: $state")
-                            QtAndroidController.onVpnStateChanged(state.ordinal)
+                            // Одинаковое состояние подряд в приложение не передаём: текущее состояние, досланное
+                            // службой при регистрации, может совпасть с рассылкой того же значения, а «подключено»
+                            // приложение должно обработать один раз.
+                            if (state == lastStateSentToQt) {
+                                Log.d(TAG, "Protocol state $state is already delivered, skipping the repeat")
+                            } else {
+                                lastStateSentToQt = state
+                                QtAndroidController.onVpnStateChanged(state.ordinal)
+                            }
                         }
                     }
 
@@ -168,9 +181,12 @@ class AmneziaActivity : QtActivity() {
                 // get a messenger from the service to send actions to the service
                 vpnServiceMessenger.set(Messenger(service))
                 // send a messenger to the service to process service events
+                val wantState = requestStateOnRegister
+                requestStateOnRegister = false
                 vpnServiceMessenger.send(
                     Action.REGISTER_CLIENT.packToMessage {
                         putString(MSG_CLIENT_NAME, ACTIVITY_MESSENGER_NAME)
+                        if (wantState) putBoolean(MSG_SEND_STATE, true)
                     },
                     replyTo = activityMessenger
                 )
@@ -185,6 +201,7 @@ class AmneziaActivity : QtActivity() {
                 isServiceConnected = false
                 vpnServiceMessenger.reset()
                 isWaitingStatus = true
+                lastStateSentToQt = null   // процесс службы завершился: у нового свой отсчёт состояний
                 QtAndroidController.onServiceDisconnected()
                 doBindService()
             }
@@ -586,6 +603,9 @@ class AmneziaActivity : QtActivity() {
 
     @MainThread
     private fun doUnbindService() {
+        // Привязки больше нет: просьба о состоянии к ней не относится, а у следующей привязки свой отсчёт состояний.
+        requestStateOnRegister = false
+        lastStateSentToQt = null
         if (isInBoundState) {
             Log.d(TAG, "Unbind service")
             isWaitingStatus = true
@@ -741,6 +761,8 @@ class AmneziaActivity : QtActivity() {
     private fun startVpn(vpnConfig: String) {
         getVpnProto(vpnConfig)?.let { proto ->
             Log.v(TAG, "Proto from config: $proto, current proto: $vpnProto")
+            // Новая попытка подключения: её первое состояние не должно быть принято за повтор прошлого.
+            lastStateSentToQt = null
             if (isServiceConnected) {
                 if (proto.serviceClass == vpnProto?.serviceClass) {
                     vpnProto = proto
@@ -752,6 +774,9 @@ class AmneziaActivity : QtActivity() {
             vpnProto = proto
             isWaitingStatus = false
             startVpnService(vpnConfig, proto)
+            // Служба начнёт подключаться раньше, чем приложение в ней зарегистрируется: при регистрации просим
+            // текущее состояние.
+            requestStateOnRegister = true
             doBindService()
         } ?: QtAndroidController.onServiceError()
     }
