@@ -222,7 +222,25 @@ extension PacketTunnelProvider {
             xrayLog(.error, message: "amnezia_xray_stop (network change): \(String(cString: err))")
             amnezia_xray_free(UnsafeMutableRawPointer(err))
         }
-        setupAndStartXray(configData: configData, completionHandler: completionHandler)
+        setupAndStartXray(configData: configData) { error in
+            if error != nil {
+                // 28.12.2026: ядро не поднялось. Вызвавший сообщит об этом системе (cancelTunnelWithError), но
+                // остановит ли она после этого туннель сама, не установлено. А hev-socks5-tunnel второго запуска
+                // в том же процессе не переживает (см. stopTunnel), поэтому процесс с неработающим туннелем оставлять
+                // нельзя. Даём системе секунду: вошла в stopTunnel — остановку выполнит он; не вошла — делаем то
+                // же, что ветка остановки VLESS: stopXray, пауза, exit.
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.0) {
+                    guard self.xrayShutdown.claimForFailsafe() else { return }
+                    xrayLog(.error, message: "Xray core did not restart and the system did not stop the tunnel, stopping here")
+                    self.stopXray {
+                        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.2) {
+                            exit(0)
+                        }
+                    }
+                }
+            }
+            completionHandler(error)
+        }
     }
 
     func stopXray(completionHandler: () -> Void) {

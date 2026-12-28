@@ -133,6 +133,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // 07.10.2026: полный конфиг xray последнего запуска (с локальным SOCKS-портом и учёткой для hev) — чтобы при
     // смене сети перезапускать ТОЛЬКО ядро xray на тех же порту и учётке, не трогая hev-socks5-tunnel.
     var lastXrayConfigData: Data?
+    // 28.12.2026: кто останавливает stealth-туннель и завершает процесс — stopTunnel или страховка после неудачного
+    // перезапуска ядра (см. NvoXrayShutdown и restartXrayCoreForNetworkChange).
+    let xrayShutdown = NvoXrayShutdown()
 #if canImport(OpenVPNAdapter)
     private var lastOpenVPNReachabilityStatus: OpenVPNReachabilityStatus?
 #endif
@@ -399,6 +402,14 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             stopOpenVPN(with: reason,
                         completionHandler: { finish.fire() })
         case .xray:
+            // 28.12.2026: остановку stealth-туннеля и завершение процесса выполняет тот, кто занял их первым.
+            // Если ядро не поднялось после смены сети и система за секунду не вошла сюда, это уже делает страховка
+            // (см. restartXrayCoreForNetworkChange): тогда системе только отвечаем — второй остановки и второго
+            // exit не будет.
+            guard xrayShutdown.claimForStop() else {
+                finish.fire()
+                return
+            }
             // Останавливаем не на очереди провайдера: если ядро xray или hev-socks5-tunnel зависнут,
             // сторож выше всё равно сработает.
             DispatchQueue.global(qos: .userInitiated).async {
@@ -783,6 +794,35 @@ extension NEProviderStopReason {
       return "@unknown default"
     }
   }
+}
+
+/// 28.12.2026: кто останавливает stealth-туннель (VLESS) и завершает процесс расширения. Претендентов два:
+/// stopTunnel — остановку запросила система, и страховка — ядро не поднялось после смены сети, расширение сообщило
+/// об этом системе, а она за секунду остановку не начала. Остановка и exit должны случиться ровно один раз,
+/// поэтому их выполняет тот, кто занял первым; отметки меняются под одним замком.
+final class NvoXrayShutdown {
+    private let lock = NSLock()
+    private var stopStarted = false   // система вошла в stopTunnel
+    private var owned = false         // остановку и завершение процесса уже кто-то выполняет
+
+    /// Система вошла в stopTunnel. true — остановку выполняет stopTunnel; false — её уже ведёт страховка.
+    func claimForStop() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        stopStarted = true
+        if owned { return false }
+        owned = true
+        return true
+    }
+
+    /// Страховка. true — остановку выполняет она; false — система уже вошла в stopTunnel.
+    func claimForFailsafe() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if stopStarted || owned { return false }
+        owned = true
+        return true
+    }
 }
 
 /// 07.10.2026: completionHandler остановки — ровно один раз (его могут позвать и обычный путь, и сторож).
