@@ -172,6 +172,9 @@ open class AmneziaVpnService : VpnService() {
     private var switching = false
     // Подключение, пришедшее во время остановки туннеля: ждёт её конца (connectToVpn, обработчик состояний).
     private var pendingConnectConfig: String? = null
+    // Текущая попытка подключения уже объявляла «подключается», то есть разрешение VPN есть и запуск туннеля
+    // начался. Нужно для клиента, который зарегистрировался позже (см. обработчик REGISTER_CLIENT).
+    private var connectingDeclared = false
     // Туннель не удалось снять, и служба останавливается (ветка срока в beginDisconnect, прерванный перебор путей):
     // её процесс завершится через STOP_SERVICE_TIMEOUT. Новых подключений такая служба не начинает (connectToVpn).
     private var stoppingAfterFailedStop = false
@@ -249,6 +252,14 @@ open class AmneziaVpnService : VpnService() {
                             val stoppingForPendingConnect = pendingConnectConfig != null &&
                                 (state == DISCONNECTING || state == DISCONNECTED)
                             if (state != UNKNOWN && !stoppingForPendingConnect) {
+                                // Запуск туннеля начался и сорвался раньше, чем клиент зарегистрировался. Клиент,
+                                // зарегистрированный с начала, увидел бы «подключается» и «отключено»; по этой паре
+                                // приложение отличает сорвавшийся запуск AmneziaWG (и уходит на VLESS) от попытки,
+                                // которая не началась вовсе (нет разрешения VPN). Отдаём ту же пару.
+                                if (state == DISCONNECTED && connectingDeclared) {
+                                    Log.d(TAG, "Send to '$clientName' the state it has missed: $CONNECTING")
+                                    messenger.send { ServiceEvent.STATUS_CHANGED.packToMessage { putStatus(CONNECTING) } }
+                                }
                                 Log.d(TAG, "Send current state to '$clientName': $state")
                                 messenger.send { ServiceEvent.STATUS_CHANGED.packToMessage { putStatus(state) } }
                             }
@@ -1081,9 +1092,11 @@ open class AmneziaVpnService : VpnService() {
         if (protocolState.value == DISCONNECTING) {
             Log.i(TAG, "Connect is deferred until the tunnel is stopped")
             pendingConnectConfig = vpnConfig
+            connectingDeclared = false   // новая попытка: «подключается» она объявит, когда начнётся
             return
         }
         pendingConnectConfig = null
+        connectingDeclared = false
 
         Log.d(TAG, "Start VPN connection")
 
@@ -1121,6 +1134,7 @@ open class AmneziaVpnService : VpnService() {
             return
         }
 
+        connectingDeclared = true
         protocolState.value = CONNECTING
 
         // Что ждать и что запускать, фиксируем здесь, в главном потоке: поля к моменту исполнения могут измениться.
