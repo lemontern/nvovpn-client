@@ -65,19 +65,55 @@ QJsonObject InterfaceConfig::toJson() const {
   return json;
 }
 
-QString InterfaceConfig::toWgConf(const QMap<QString, QString>& extra) const {
-#define VALIDATE(x) \
-  if (x.contains("\n")) return "";
+// NvoVPN (D-12): значение поля, которое пойдёт в текст конфигурации туннеля, не должно менять его строение.
+// Перевод строки добавил бы в конфигурацию свои строки, а на Windows весь текст передаётся службе туннеля одним
+// аргументом командной строки в кавычках — кавычка внутри оборвала бы аргумент. Управляющих знаков и кавычек
+// в настоящих значениях (ключи, адреса, числа, параметры маскировки) не бывает.
+static bool wgConfValueIsSafe(const QString& value) {
+  for (const QChar c : value) {
+    if (c.unicode() < 0x20 || c.unicode() == 0x7f || c == QLatin1Char('"')) {
+      return false;
+    }
+  }
+  return true;
+}
 
-  VALIDATE(m_privateKey);
-  VALIDATE(m_deviceIpv4Address);
-  VALIDATE(m_deviceIpv6Address);
-  VALIDATE(m_serverIpv4Gateway);
-  VALIDATE(m_serverIpv6Gateway);
-  VALIDATE(m_serverPublicKey);
-  VALIDATE(m_serverIpv4AddrIn);
-  VALIDATE(m_serverIpv6AddrIn);
-#undef VALIDATE
+// Имя параметра — только латинские буквы и цифры, первая — буква (Table, I1…I5 и подобные).
+static bool wgConfKeyIsSafe(const QString& key) {
+  if (key.isEmpty() || key.size() > 32) {
+    return false;
+  }
+  for (qsizetype i = 0; i < key.size(); ++i) {
+    const ushort c = key.at(i).unicode();
+    const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    const bool digit = c >= '0' && c <= '9';
+    if (!letter && !(digit && i > 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+QString InterfaceConfig::toWgConf(const QMap<QString, QString>& extra) const {
+  // Раньше проверялись только восемь полей и только на перевод строки; адреса DNS, параметры маскировки
+  // (Jc…H4, I1…I5) и дополнительные параметры уходили в текст как есть.
+  const QString* values[] = {
+      &m_privateKey,          &m_deviceIpv4Address,        &m_deviceIpv6Address,
+      &m_serverIpv4Gateway,   &m_serverIpv6Gateway,        &m_serverPublicKey,
+      &m_serverIpv4AddrIn,    &m_serverIpv6AddrIn,         &m_primaryDnsServer,
+      &m_secondaryDnsServer,  &m_junkPacketCount,          &m_junkPacketMinSize,
+      &m_junkPacketMaxSize,   &m_initPacketJunkSize,       &m_responsePacketJunkSize,
+      &m_cookieReplyPacketJunkSize, &m_transportPacketJunkSize, &m_initPacketMagicHeader,
+      &m_responsePacketMagicHeader, &m_underloadPacketMagicHeader, &m_transportPacketMagicHeader};
+  for (const QString* value : values) {
+    if (!wgConfValueIsSafe(*value)) return "";
+  }
+  for (auto it = m_specialJunk.constBegin(); it != m_specialJunk.constEnd(); ++it) {
+    if (!wgConfKeyIsSafe(it.key()) || !wgConfValueIsSafe(it.value())) return "";
+  }
+  for (auto it = extra.constBegin(); it != extra.constEnd(); ++it) {
+    if (!wgConfKeyIsSafe(it.key()) || !wgConfValueIsSafe(it.value())) return "";
+  }
 
   QString content;
   QTextStream out(&content);
