@@ -89,7 +89,8 @@ extension PacketTunnelProvider {
                     errorNotifier.notify(PacketTunnelProviderError.couldNotStartBackend)
                     completionHandler(PacketTunnelProviderError.couldNotStartBackend)
                 case .invalidState:
-                    fatalError()
+                    errorNotifier.notify(PacketTunnelProviderError.couldNotStartBackend)
+                    completionHandler(PacketTunnelProviderError.couldNotStartBackend)
                 }
             }
         } catch {
