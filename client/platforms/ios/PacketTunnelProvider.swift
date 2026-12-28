@@ -486,8 +486,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             self.isApplyingNetworkChange = true
-            DispatchQueue.main.async {
-                self.handle(networkChange: path) { [weak self] _ in
+            DispatchQueue.main.async { [self] in
+                self.handle(networkChange: path) { [weak self] error in
+                    if let error, let self, self.protoType == .xray {
+                        self.cancelTunnelWithError(error)
+                    }
                     self?.networkChangeQueue.async {
                         self?.isApplyingNetworkChange = false
                     }
