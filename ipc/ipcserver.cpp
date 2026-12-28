@@ -8,10 +8,13 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QObject>
+#include <QRandomGenerator>
 #include <QRemoteObjectHost>
 #include <QRemoteObjectNode>
 #include <QString>
 #include <QStringList>
+
+#include <limits>
 
 #include "logger.h"
 #include "ipcpeer.h"
@@ -37,25 +40,39 @@ int IpcServer::createPrivilegedProcess()
     qDebug() << "IpcServer::createPrivilegedProcess";
 #endif
 
-    m_localpid++;
+    // NvoVPN (D-12): номер канала процесса — случайный. Раньше номера шли подряд (1, 2, 3…), и имя следующего
+    // канала было известно заранее: посторонняя программа могла занять его раньше службы, и тогда процесс не
+    // создавался вовсе (см. ниже) — подключение по VLESS срывалось, пока она держит имя. Случайное имя заранее
+    // не занять. Номер положительный: отрицательные значения — коды отказа (ipc.h).
+    int processId = 0;
+    for (int attempt = 0; attempt < 32 && processId == 0; ++attempt) {
+        const int candidate = QRandomGenerator::system()->bounded(1, std::numeric_limits<int>::max());
+        if (!m_processes.contains(candidate)) {
+            processId = candidate;
+        }
+    }
+    if (processId == 0) {
+        qWarning() << "Unable to pick a free number for the process channel";
+        return amnezia::ipcProcessChannelFailed;
+    }
 
     ProcessDescriptor pd(this);
 
     pd.localServer->setSocketOptions(QLocalServer::WorldAccessOption);
 
     // NvoVPN: и у канала процесса первый экземпляр создаёт сама служба — он задаёт права канала (см.
-    // ipcpipeguard.h). Имена этих каналов предсказуемы (…_1, …_2, …): если имя заранее заняла посторонняя
-    // программа, канал не открывается, и процесс не создаётся. Свой экземпляр закрывается при выходе отсюда.
+    // ipcpipeguard.h). Если имя всё же занято посторонней программой, канал не открывается, и процесс не
+    // создаётся. Свой экземпляр закрывается при выходе отсюда.
     amnezia::IpcPipeGuard guard;
     QString guardError;
-    if (!guard.reserve(amnezia::getIpcProcessUrl(m_localpid), &guardError)) {
-        qWarning().noquote() << QString("Unable to open the process channel %1: %2").arg(m_localpid).arg(guardError);
+    if (!guard.reserve(amnezia::getIpcProcessUrl(processId), &guardError)) {
+        qWarning().noquote() << QString("Unable to open the process channel %1: %2").arg(processId).arg(guardError);
         // Приложению сообщается, что имя канала занято: это тот же случай, что чужой канал службы, и человеку
         // называется та же причина.
         return guard.nameInUse() ? amnezia::ipcProcessChannelNameTaken : amnezia::ipcProcessChannelFailed;
     }
 
-    if (!pd.localServer->listen(amnezia::getIpcProcessUrl(m_localpid))) {
+    if (!pd.localServer->listen(amnezia::getIpcProcessUrl(processId))) {
         qDebug() << QString("Unable to start the server: %1.").arg(pd.localServer->errorString());
         return amnezia::ipcProcessChannelFailed;
     }
@@ -88,9 +105,9 @@ int IpcServer::createPrivilegedProcess()
 
     QObject::connect(pd.serverNode.data(), &QRemoteObjectHost::destroyed, this, [pd]() { qDebug() << "QRemoteObjectHost::destroyed"; });
 
-    m_processes.insert(m_localpid, pd);
+    m_processes.insert(processId, pd);
 
-    return m_localpid;
+    return processId;
 }
 
 void IpcServer::stopAbandonedProcesses()

@@ -50,7 +50,6 @@ public:
     virtual bool stopNetworkCheck() override;
 
 private:
-    int m_localpid = 0;
 
     struct ProcessDescriptor {
         ProcessDescriptor (QObject *parent = nullptr) {
