@@ -218,6 +218,12 @@ extension PacketTunnelProvider {
             completionHandler(nil)
             return
         }
+        // 28.12.2026: система уже останавливает туннель — ядро заново не поднимаем. Этот вызов мог стоять в очереди
+        // с момента смены сети: stopTunnel отменяет только ту обработку, которая ещё не началась.
+        if xrayShutdown.hasStopStarted {
+            completionHandler(nil)
+            return
+        }
         if let err = amnezia_xray_stop() {
             xrayLog(.error, message: "amnezia_xray_stop (network change): \(String(cString: err))")
             amnezia_xray_free(UnsafeMutableRawPointer(err))

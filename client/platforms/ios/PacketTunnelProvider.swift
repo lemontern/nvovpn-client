@@ -823,6 +823,13 @@ final class NvoXrayShutdown {
         owned = true
         return true
     }
+
+    /// Система уже останавливает туннель.
+    var hasStopStarted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopStarted
+    }
 }
 
 /// 07.10.2026: completionHandler остановки — ровно один раз (его могут позвать и обычный путь, и сторож).
