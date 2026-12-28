@@ -1,6 +1,7 @@
 package org.amnezia.vpn.protocol.wireguard
 
 import android.net.VpnService.Builder
+import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,6 +25,15 @@ import org.amnezia.vpn.util.optStringOrNull
 import org.json.JSONObject
 
 private const val TAG = "Wireguard"
+
+// Как часто смотреть, появилось ли первое рукопожатие. Раньше — раз в секунду: «подключено» объявлялось не раньше
+// чем через секунду после создания туннеля, даже если сервер ответил за десятки миллисекунд, а повторное
+// рукопожатие (его протокол шлёт через 5 с) было видно только на шестой-седьмой секунде. Первые секунды смотрим
+// часто; дальше — как раньше, чтобы туннель без ответа сервера не опрашивался пять раз в секунду бесконечно.
+// Частый опрос покрывает три попытки рукопожатия: сразу, через 5 с и через 10 с.
+private const val HANDSHAKE_POLL_FAST_MS = 200L
+private const val HANDSHAKE_POLL_SLOW_MS = 1000L
+private const val HANDSHAKE_POLL_FAST_WINDOW_MS = 15_000L
 
 open class Wireguard : Protocol() {
 
@@ -176,12 +186,20 @@ open class Wireguard : Protocol() {
     private fun launchStatusJob() {
         Log.d(TAG, "Launch status job")
         statusJob = scope.launch {
+            val startedAt = SystemClock.elapsedRealtime()
+            var polls = 0
             while (true) {
                 val lastHandshake = getLastHandshake()
+                polls++
                 Log.v(TAG, "lastHandshake=$lastHandshake")
                 if (lastHandshake == 0L) {
-                    delay(1000)
+                    val waited = SystemClock.elapsedRealtime() - startedAt
+                    delay(if (waited < HANDSHAKE_POLL_FAST_WINDOW_MS) HANDSHAKE_POLL_FAST_MS else HANDSHAKE_POLL_SLOW_MS)
                     continue
+                }
+                // В журнал — только сколько ждали и сколько раз смотрели: ни адресов, ни ключей, ни строк конфига.
+                if (lastHandshake > 0L) {
+                    Log.d(TAG, "First handshake after ${SystemClock.elapsedRealtime() - startedAt} ms, $polls polls")
                 }
                 if (lastHandshake == -2L || lastHandshake > 0L) state.value = CONNECTED
                 else if (lastHandshake == -1L) state.value = DISCONNECTED
