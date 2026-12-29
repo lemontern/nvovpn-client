@@ -32,6 +32,8 @@
 
 
 #include "3rd/QJsonStruct/QJsonIO.hpp"
+#include <QDebug>
+#include <QJsonDocument>
 #include <QUrlQuery>
 #include "serialization.h"
 
@@ -184,6 +186,72 @@ QJsonObject Deserialize(const QString &str, QString *alias, QString *errMessage)
             QJsonIO::SetValue(stream, multiMode, { "grpcSettings", "multiMode" });
         }
     }
+    else if (type == "xhttp")
+    {
+        // NvoVPN 29.12.2026: транспорт XHTTP. Раньше от него в конфиг попадало только имя сети, а путь, узел и режим
+        // терялись: ссылка разбиралась без ошибки, но подключение шло с путём по умолчанию. Разбор намеренно строгий —
+        // то, на чём ядро не стартует, отклоняется здесь, а не при подъёме туннеля.
+        QJsonObject xhttp;
+        const auto path = QUrl::fromPercentEncoding(query.queryItemValue("path").toUtf8());
+        if (!path.isEmpty())
+        {
+            xhttp["path"] = path;
+        }
+        const auto xhttpHost = QUrl::fromPercentEncoding(query.queryItemValue("host").toUtf8());
+        if (!xhttpHost.isEmpty())
+        {
+            xhttp["host"] = xhttpHost;
+        }
+        const auto mode = QUrl::fromPercentEncoding(query.queryItemValue("mode").toUtf8());
+        if (!mode.isEmpty())
+        {
+            // Те же значения, что принимает ядро; пустой режим оно само считает за auto.
+            static const QStringList knownModes = { "auto", "packet-up", "stream-up", "stream-one" };
+            if (!knownModes.contains(mode))
+            {
+                *errMessage = QObject::tr("unsupported xhttp mode: %1").arg(mode);
+                return QJsonObject();
+            }
+            xhttp["mode"] = mode;
+        }
+        if (query.hasQueryItem("extra"))
+        {
+            // extra — JSON-объект с дополнительными настройками. Ядро разбирает его само: при наличии extra все
+            // настройки, кроме пути, узла и режима, берутся из него.
+            QJsonParseError parseError;
+            const auto extraDoc = QJsonDocument::fromJson(QUrl::fromPercentEncoding(query.queryItemValue("extra").toUtf8()).toUtf8(), &parseError);
+            if (parseError.error != QJsonParseError::NoError || !extraDoc.isObject())
+            {
+                *errMessage = QObject::tr("xhttp extra is not a JSON object");
+                return QJsonObject();
+            }
+            QJsonObject extra = extraDoc.object();
+            // Отдельный канал загрузки ведёт на другой адрес, а из туннеля исключается только адрес из ссылки:
+            // загрузка ушла бы в сам туннель.
+            if (extra.contains("downloadSettings"))
+            {
+                extra.remove("downloadSettings");
+                qWarning() << "vless: xhttp extra.downloadSettings is not supported and was dropped";
+            }
+            const auto headerNames = extra.value("headers").toObject().keys();
+            for (const auto &headerName : headerNames)
+            {
+                if (headerName.compare(QLatin1String("host"), Qt::CaseInsensitive) == 0)
+                {
+                    *errMessage = QObject::tr("xhttp extra headers must not contain host");
+                    return QJsonObject();
+                }
+            }
+            if (!extra.isEmpty())
+            {
+                xhttp["extra"] = extra;
+            }
+        }
+        if (!xhttp.isEmpty())
+        {
+            stream["xhttpSettings"] = xhttp;
+        }
+    }
 
     // tls-wise settings
     const auto hasSecurity = query.hasQueryItem("security");
@@ -207,7 +275,12 @@ QJsonObject Deserialize(const QString &str, QString *alias, QString *errMessage)
         const auto alpnRaw = QUrl::fromPercentEncoding(query.queryItemValue("alpn").toUtf8());
         QStringList aplnElems = alpnRaw.split(",");
         // h2 protocol is not supported by xray
-        aplnElems.removeAll("h2");
+        // NvoVPN 29.12.2026: это верно для прежних транспортов (с h2 рукопожатие WebSocket через CDN не проходит).
+        // XHTTP, наоборот, работает поверх HTTP/2: без h2 в alpn он уходит на HTTP/1.1.
+        if (type != "xhttp")
+        {
+            aplnElems.removeAll("h2");
+        }
         if (!aplnElems.isEmpty()) {
             const auto alpnArray = QJsonArray::fromStringList(aplnElems);
             QJsonIO::SetValue(stream, alpnArray, { tlsKey, "alpn" });
