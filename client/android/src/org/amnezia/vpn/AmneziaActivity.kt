@@ -92,6 +92,9 @@ class AmneziaActivity : QtActivity() {
     private var requestStateOnRegister = false
     // Последнее состояние, переданное приложению по этой привязке и в этой попытке подключения.
     private var lastStateSentToQt: ProtocolState? = null
+    // «Отключить» нажато, пока связь со службой ещё устанавливается (сразу после «Подключить»): команду некому
+    // отправить, а широковещательный запрос служба ещё не слушает. Отправим её, как только зарегистрируемся в службе.
+    private var disconnectOnRegister = false
     private var notificationStateReceiver: BroadcastReceiver? = null
     private lateinit var vpnServiceMessenger: IpcMessenger
     private var pfd: ParcelFileDescriptor? = null
@@ -191,6 +194,12 @@ class AmneziaActivity : QtActivity() {
                     replyTo = activityMessenger
                 )
                 isServiceConnected = true
+                if (disconnectOnRegister) {
+                    // Запуск с конфигом служба получает раньше этой команды, поэтому она снимет уже начатое подключение.
+                    disconnectOnRegister = false
+                    Log.d(TAG, "Send the disconnect requested before the service was connected")
+                    vpnServiceMessenger.send(Action.DISCONNECT)
+                }
                 if (isWaitingStatus) {
                     vpnServiceMessenger.send(Action.REQUEST_STATUS, replyTo = activityMessenger)
                 }
@@ -202,6 +211,7 @@ class AmneziaActivity : QtActivity() {
                 vpnServiceMessenger.reset()
                 isWaitingStatus = true
                 lastStateSentToQt = null   // процесс службы завершился: у нового свой отсчёт состояний
+                disconnectOnRegister = false   // отключать больше нечего
                 QtAndroidController.onServiceDisconnected()
                 doBindService()
             }
@@ -606,6 +616,7 @@ class AmneziaActivity : QtActivity() {
         // Привязки больше нет: просьба о состоянии к ней не относится, а у следующей привязки свой отсчёт состояний.
         requestStateOnRegister = false
         lastStateSentToQt = null
+        disconnectOnRegister = false
         if (isInBoundState) {
             Log.d(TAG, "Unbind service")
             isWaitingStatus = true
@@ -763,6 +774,8 @@ class AmneziaActivity : QtActivity() {
             Log.v(TAG, "Proto from config: $proto, current proto: $vpnProto")
             // Новая попытка подключения: её первое состояние не должно быть принято за повтор прошлого.
             lastStateSentToQt = null
+            // Человек снова нажал «Подключить»: отложенное «Отключить» к прошлой попытке больше не относится.
+            disconnectOnRegister = false
             if (isServiceConnected) {
                 if (proto.serviceClass == vpnProto?.serviceClass) {
                     vpnProto = proto
@@ -818,6 +831,11 @@ class AmneziaActivity : QtActivity() {
     @MainThread
     private fun disconnectFromVpn() {
         Log.d(TAG, "Disconnect from VPN")
+        if (isInBoundState && !isServiceConnected) {
+            // Привязка начата, но связи со службой ещё нет: отправка ниже пропадёт. Запоминаем просьбу.
+            Log.d(TAG, "The service is not connected yet, the disconnect will be sent on registration")
+            disconnectOnRegister = true
+        }
         vpnServiceMessenger.send(Action.DISCONNECT)
         // NvoVPN fix (EMUI/Huawei): при заморозке foreground-сервиса onServiceConnected может не
         // прийти -> vpnServiceMessenger не привязан -> send() молча теряется (messenger?.sendMsg).
