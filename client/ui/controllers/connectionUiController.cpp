@@ -28,9 +28,9 @@ ConnectionUiController::ConnectionUiController(ConnectionController* connectionC
 void ConnectionUiController::openConnection()
 {
     // 21.12.2026: новая попытка подключения — отметка прошлого «Отключить» к ней не относится. Когда попытка идёт
-    // через сервер, отметку снимает оркестратор; «Connect» из трея поднимает сохранённую конфигурацию мимо него,
-    // и отметка оставалась: первый настоящий обрыв AmneziaWG в такой сессии принимался за действие человека и
-    // не лечился уходом на запасной протокол.
+    // через сервер, отметку снимает оркестратор; до 29.12.2026 «Connect» из трея поднимал сохранённую конфигурацию
+    // мимо него, и отметка оставалась: первый настоящий обрыв AmneziaWG в такой сессии принимался за действие
+    // человека и не лечился уходом на запасной протокол. Теперь сюда приходит только оркестратор; сброс оставлен.
     m_userInitiatedClose = false;
 
     const QString serverId = m_serversController->getDefaultServerId();
@@ -49,6 +49,13 @@ void ConnectionUiController::openConnection()
 void ConnectionUiController::closeConnection()
 {
     m_connectionController->closeConnection();
+}
+
+// Пункт «Connect» в трее. Это не переключатель: если попытка подключения уже ждёт ответа сервера, она продолжается;
+// без входа в учётную запись оркестратор показывает главное окно.
+void ConnectionUiController::requestConnectionByUser()
+{
+    emit userConnectRequested(false);
 }
 
 void ConnectionUiController::closeConnectionByUser()

@@ -472,8 +472,11 @@ void CoreSignalHandlers::initNotificationHandler()
             &NotificationHandler::setConnectionState);
 
     connect(m_coreController->m_notificationHandler, &NotificationHandler::raiseRequested, m_coreController->m_pageController, &PageController::raiseMainWindow);
+    // 29.12.2026: «Connect» из трея — просьба человека подключить, и ведёт её оркестратор, как нажатие главной
+    // кнопки: конфигурацию выдаёт сервер. Раньше пункт напрямую поднимал конфигурацию, сохранённую при прошлом
+    // подключении: без путей сервера, без сторожей и без событий, в том числе пока шёл запрос к серверу.
     connect(m_coreController->m_notificationHandler, &NotificationHandler::connectRequested, m_coreController->m_connectionUiController,
-            static_cast<void (ConnectionUiController::*)()>(&ConnectionUiController::openConnection));
+            &ConnectionUiController::requestConnectionByUser);
     // 21.12.2026: «Disconnect» из трея — такое же осознанное отключение, как кнопка в окне. Шло без
     // отметки: рабочий AmneziaWG после него считался оборвавшимся (ложные tunnel_dead и switch, уход на VLESS),
     // а в паузе перебора путей отключение не отменяло подъём следующего пути.

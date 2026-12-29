@@ -49,6 +49,8 @@ public slots:
     // Отключение, которое запросил сам пользователь. Нужно, чтобы оркестратор отличал его
     // от обрыва связи: на обрыв он уходит на VLESS, а на осознанное «Отключить» — не лезет.
     void closeConnectionByUser();
+    // 29.12.2026: просьба подключить от входа, который переключателем не является, — пункт «Connect» в трее.
+    void requestConnectionByUser();
 
     bool isRevokeBlockedDuringActiveConnection(const QString &serverId, int containerIndex, const QString &clientId) const;
 
@@ -64,7 +66,7 @@ signals:
     void userCloseRequested();
     // 29.12.2026: человек просит подключить не главной кнопкой. toggled — просьба пришла от переключателя: если
     // попытка подключения уже ждёт ответа сервера, переключатель её отменяет. Вход, который переключателем не
-    // является, идущую попытку не трогает. Что делать дальше, решает оркестратор.
+    // является (пункт «Connect» в трее), идущую попытку не трогает. Что делать дальше, решает оркестратор.
     void userConnectRequested(bool toggled);
 
     void connectionErrorOccurred(ErrorCode errorCode);
