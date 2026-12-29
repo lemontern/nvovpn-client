@@ -1063,6 +1063,8 @@ open class AmneziaVpnService : VpnService() {
      * 29.12.2026: и после того, как туннель снят насовсем, — обычной сетью. Раньше события подключения, которое
      * кончилось неудачей (мёртвый путь, ни один запасной не поднялся), оставались в очереди до следующего
      * подключения, а если служба завершалась раньше — пропадали. Если сервер не ответил, отправка повторяется.
+     * Событие, которое сервер отверг насовсем, из очереди выбрасывается: раньше оно оставалось первым и запирало
+     * за собой все остальные, пока очередь не переполнялась.
      */
     private fun event(name: String, fill: JSONObject.() -> Unit): JSONObject =
         JSONObject().apply { put("event", name); put("app", appVersion); fill() }
@@ -1096,16 +1098,21 @@ open class AmneziaVpnService : VpnService() {
         }
     }
 
-    // Отправляет очередь по порядку. true — повторять незачем: очередь пуста, либо сервер ответил отказом (то же
-    // событие он отвергнет и при повторе; оно остаётся первым в очереди до следующей отправки, как раньше), либо
-    // эту отправку уже сменила следующая. false — сервер не ответил: сеть ещё не вернулась или туннель не несёт
-    // данные, позже стоит повторить.
+    // Отправляет очередь по порядку. Событие, которое сервер отверг насовсем (ответ 4xx, кроме 408 и 429), из
+    // очереди выбрасывается: при повторе ответ будет тем же, а оставленное первым, оно не давало бы уйти остальным.
+    // true — повторять незачем: очередь пуста, либо сервер ответил временным отказом (5xx, 408, 429; событие
+    // остаётся первым в очереди до следующей отправки, как раньше), либо эту отправку уже сменила следующая.
+    // false — сервер не ответил: сеть ещё не вернулась или туннель не несёт данные, позже стоит повторить.
     private suspend fun drainTelemetry(live: NvoLiveness): Boolean {
         while (true) {
             if (coroutineContext[Job]?.isCancelled == true) return true
             val ev = synchronized(telemetryQueue) { telemetryQueue.removeFirstOrNull() } ?: return true
             val code = postTelemetry(live, ev)
             if (code in 200..299) continue
+            if (code in 400..499 && code != 408 && code != 429) {
+                Log.w(TAG, "telemetry: the server refused the event '${ev.optString("event")}' with code $code, the event is dropped")
+                continue
+            }
             synchronized(telemetryQueue) { telemetryQueue.addFirst(ev) }
             return code != TELEMETRY_NO_ANSWER
         }
