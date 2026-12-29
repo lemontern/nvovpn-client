@@ -116,6 +116,10 @@ private const val SWITCH_CONNECT_TIMEOUT_MS = 12000L
 private const val SWITCH_PROBE_DELAY_MS = 2500L
 private const val SWITCH_MAX_CYCLES = 3                   // полных перебора кандидатов за сессию
 private const val TELEMETRY_QUEUE_MAX = 50
+// Паузы перед повторными попытками отправить очередь событий. После снятия туннеля первая попытка тоже идёт после
+// первой паузы: сеть устройства возвращается не сразу.
+private val TELEMETRY_RETRY_PAUSES_MS = longArrayOf(3000L, 10000L, 30000L)
+private const val TELEMETRY_NO_ANSWER = -1   // вместо кода ответа: сервер не ответил (сеть, срок)
 
 private data class NvoCandidate(val path: String, val config: String)
 
@@ -189,6 +193,7 @@ open class AmneziaVpnService : VpnService() {
     @Volatile
     private var sessionProven = false
     private val telemetryQueue = ArrayDeque<JSONObject>()
+    private var telemetryJob: Job? = null
     private val appVersion: String by lazy(NONE) {
         try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (e: Exception) { "" }
     }
@@ -536,6 +541,8 @@ open class AmneziaVpnService : VpnService() {
 
                     DISCONNECTED -> {
                         cleanUpAfterTunnel()
+                        // Между путями перебора туннель тоже снимается — это не конец, очередь событий подождёт.
+                        if (!switching) flushTelemetry(afterDisconnect = true)
                         if (!isServiceBound && !switching) stopService()
                     }
 
@@ -1018,6 +1025,8 @@ open class AmneziaVpnService : VpnService() {
             } else {
                 onError("Соединение потеряно: ни один резервный канал не поднялся. Нажмите «Подключить».")
             }
+            // Обработчик состояний очередь событий здесь не отправил: для него перебор ещё шёл.
+            flushTelemetry(afterDisconnect = true)
             // Туннель так и не снялся: stopVpn вернулся, а состояние DISCONNECTED не пришло — после прерванного
             // перебора либо после последней остановки, когда не поднялся ни один путь. Дальше — как при таком же
             // исходе обычного отключения: останавливаем службу. Иначе состояние остаётся DISCONNECTING, и ни
@@ -1051,6 +1060,9 @@ open class AmneziaVpnService : VpnService() {
     /**
      * Телеметрия сессий → POST /api/v1/connection/event (sanctum). Очередь: события копятся и уходят,
      * когда туннель заведомо жив (после CONNECTED/успешного свитча) — иначе POST уйдёт в мёртвый туннель.
+     * 29.12.2026: и после того, как туннель снят насовсем, — обычной сетью. Раньше события подключения, которое
+     * кончилось неудачей (мёртвый путь, ни один запасной не поднялся), оставались в очереди до следующего
+     * подключения, а если служба завершалась раньше — пропадали. Если сервер не ответил, отправка повторяется.
      */
     private fun event(name: String, fill: JSONObject.() -> Unit): JSONObject =
         JSONObject().apply { put("event", name); put("app", appVersion); fill() }
@@ -1062,21 +1074,45 @@ open class AmneziaVpnService : VpnService() {
         }
     }
 
-    private fun flushTelemetry() {
+    // afterDisconnect = false — туннель поднят: первая попытка сразу, сквозь него. true — туннель снят насовсем:
+    // отправка идёт обычной сетью, и первая попытка тоже после паузы. Повторы прекращаются, когда состояние туннеля
+    // сменилось: очередь уйдёт следующим вызовом — после снятия туннеля либо когда новый туннель поднимется.
+    // Очередь живёт в памяти службы: если служба завершится раньше, неотправленное пропадёт, как и раньше.
+    @MainThread
+    private fun flushTelemetry(afterDisconnect: Boolean = false) {
         val live = nvoLiveness ?: return
         if (live.token.isEmpty() || live.apiBase.isEmpty()) return
-        connectionScope.launch {
-            while (true) {
-                val ev = synchronized(telemetryQueue) { telemetryQueue.removeFirstOrNull() } ?: break
-                if (!postTelemetry(live, ev)) {
-                    synchronized(telemetryQueue) { telemetryQueue.addFirst(ev) }
-                    break
-                }
+        if (synchronized(telemetryQueue) { telemetryQueue.isEmpty() }) return
+        val expected = if (afterDisconnect) DISCONNECTED else CONNECTED
+        telemetryJob?.cancel()   // прежние попытки больше не нужны: очередь одна, её забирает новая отправка
+        telemetryJob = connectionScope.launch {
+            if (!afterDisconnect && drainTelemetry(live)) return@launch
+            for (pauseMs in TELEMETRY_RETRY_PAUSES_MS) {
+                delay(pauseMs)
+                if (protocolState.value != expected) return@launch
+                if (drainTelemetry(live)) return@launch
             }
+            Log.w(TAG, "telemetry: the queue is not sent, the server does not answer")
         }
     }
 
-    private fun postTelemetry(live: NvoLiveness, ev: JSONObject): Boolean = try {
+    // Отправляет очередь по порядку. true — повторять незачем: очередь пуста, либо сервер ответил отказом (то же
+    // событие он отвергнет и при повторе; оно остаётся первым в очереди до следующей отправки, как раньше), либо
+    // эту отправку уже сменила следующая. false — сервер не ответил: сеть ещё не вернулась или туннель не несёт
+    // данные, позже стоит повторить.
+    private suspend fun drainTelemetry(live: NvoLiveness): Boolean {
+        while (true) {
+            if (coroutineContext[Job]?.isCancelled == true) return true
+            val ev = synchronized(telemetryQueue) { telemetryQueue.removeFirstOrNull() } ?: return true
+            val code = postTelemetry(live, ev)
+            if (code in 200..299) continue
+            synchronized(telemetryQueue) { telemetryQueue.addFirst(ev) }
+            return code != TELEMETRY_NO_ANSWER
+        }
+    }
+
+    // Код ответа сервера либо TELEMETRY_NO_ANSWER.
+    private fun postTelemetry(live: NvoLiveness, ev: JSONObject): Int = try {
         val conn = URL(live.apiBase + "/connection/event").openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
         conn.connectTimeout = 6000
@@ -1089,10 +1125,10 @@ open class AmneziaVpnService : VpnService() {
         conn.outputStream.use { it.write(ev.toString().toByteArray()) }
         val code = conn.responseCode
         conn.disconnect()
-        code in 200..299
+        code
     } catch (e: Exception) {
         Log.w(TAG, "telemetry: ${e.javaClass.simpleName}: ${e.message}")
-        false
+        TELEMETRY_NO_ANSWER
     }
 
     @MainThread
@@ -1200,6 +1236,9 @@ open class AmneziaVpnService : VpnService() {
         }
         cancelSwitch(why)
         beginDisconnect()
+        // Отключение пришлось на паузу между путями перебора: туннель уже снят, смены состояния не будет, и
+        // обработчик состояний очередь событий не отправит.
+        if (isDisconnected) flushTelemetry(afterDisconnect = true)
     }
 
     // Одна задача остановки туннеля на оба случая — отключение и перебор путей (disconnectForSwitch()).
