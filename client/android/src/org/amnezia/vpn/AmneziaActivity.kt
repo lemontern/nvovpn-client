@@ -341,6 +341,14 @@ class AmneziaActivity : QtActivity() {
                     doBindService()
                 }
             }
+            // Окно вернулось на экран при готовой связи со службой. Служба могла сменить состояние без участия окна
+            // (кнопка «Подключить» в уведомлении), либо её событие до окна не дошло. Спрашиваем состояние; с состоянием
+            // окна его сверяет код C++ (AndroidController::statusResynced). Только здесь, не в onResume: тот приходит
+            // и после системных окон разрешений.
+            if (isServiceConnected) {
+                isWaitingStatus = true
+                vpnServiceMessenger.send(Action.REQUEST_STATUS, replyTo = activityMessenger)
+            }
         }
     }
 

@@ -402,6 +402,31 @@ void CoreSignalHandlers::initAndroidConnectionHandler()
         m_coreController->m_connectionUiController->onConnectionStateChanged(state);
         m_coreController->m_connectionController->restoreConnection();
     });
+    // 29.12.2026: окно вернулось на экран и спросило у службы состояние (AmneziaActivity.onStart). Ответ сверяется с
+    // состоянием окна, но только когда окно не посреди своего перехода.
+    //  - Служба работает, а окно «не подключено»: служба поднята без окна (кнопка «Подключить» в уведомлении), и её
+    //    события в окне принять некому. Связь восстанавливается так же, как при запуске приложения.
+    //  - Служба не работает, а окно «подключено»: событие об отключении до окна не дошло. Окно переходит в «отключено»
+    //    тем же сигналом, что и при событии службы, но без ухода на запасной протокол: причина отключения неизвестна
+    //    (это могло быть и «Отключить» в уведомлении), поэтому поднимать VPN заново здесь нельзя.
+    connect(AndroidController::instance(), &AndroidController::statusResynced, this, [this](Vpn::ConnectionState state) {
+        auto *connectionUi = m_coreController->m_connectionUiController;
+        if (connectionUi->isConnectionInProgress()) {
+            return;
+        }
+        const bool serviceActive = state == Vpn::ConnectionState::Connecting || state == Vpn::ConnectionState::Connected
+                || state == Vpn::ConnectionState::Reconnecting;
+        const bool serviceIdle = state == Vpn::ConnectionState::Disconnected || state == Vpn::ConnectionState::Unknown;
+        if (serviceActive && !connectionUi->isConnected()) {
+            qInfo() << "Android: служба работает без участия окна, состояние окна восстановлено";
+            connectionUi->onConnectionStateChanged(state);
+            m_coreController->m_connectionController->restoreConnection();
+        } else if (serviceIdle && connectionUi->isConnected()) {
+            qInfo() << "Android: служба не работает, а окно показывало «подключено» — состояние окна исправлено";
+            m_coreController->m_awgTunnelWasUp = false;   // это не обрыв рабочего туннеля: на запасной протокол не уходим
+            emit AndroidController::instance()->connectionStateChanged(Vpn::ConnectionState::Disconnected);
+        }
+    });
     connect(AndroidController::instance(), &AndroidController::importConfigFromOutside, this, [this](QString data) {
         emit m_coreController->m_pageController->goToPageHome();
         m_coreController->m_importController->extractConfigFromData(data);

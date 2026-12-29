@@ -30,6 +30,10 @@ AndroidController::AndroidController() : QObject()
                     qDebug() << "Initialization by service status";
                     isWaitingStatus = false;
                     emit initConnectionState(convertState(state));
+                } else {
+                    // 29.12.2026: ответ на запрос, который активность шлёт при возврате окна на экран (onStart).
+                    // Раньше такой ответ выбрасывался; теперь он сверяется с состоянием окна.
+                    emit statusResynced(convertState(state));
                 }
             },
             Qt::QueuedConnection);

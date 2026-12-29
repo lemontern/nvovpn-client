@@ -77,6 +77,7 @@ signals:
     void deepLinkReceived(QString url);   // nvovpn://login?code=... из браузера
     void importConfigFromOutside(QString config);
     void initConnectionState(Vpn::ConnectionState state);
+    void statusResynced(Vpn::ConnectionState state);   // 29.12.2026: ответ службы о состоянии вне первичного ожидания
     void authenticationResult(bool result);
     void imeInsetsChanged(int heightDp);
     void systemBarsInsetsChanged(int navBarHeightDp, int statusBarHeightDp);
