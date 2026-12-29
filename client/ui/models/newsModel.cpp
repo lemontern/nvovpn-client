@@ -139,8 +139,46 @@ void NewsModel::setUpdateNotification(const QString &id, const QString &title, c
     updateItem.timestamp = QDateTime::currentDateTimeUtc();
     updateItem.isUpdate = true;
 
+    // 29.12.2026: запись об обновлении всегда первая строка. Когда она появляется, остальные строки сдвигаются на одну,
+    // и номер открытой записи сдвигается вместе с ними (раньше он начинал указывать на соседнюю запись).
+    const bool shiftProcessed = !m_updateItem.has_value() && m_processedIndex >= 0;
+    if (shiftProcessed)
+        ++m_processedIndex;
+
     m_updateItem = updateItem;
     updateModel();
+    if (shiftProcessed)
+        emit processedIndexChanged(m_processedIndex);
+}
+
+// 29.12.2026: в новостях не больше одной записи об обновлении, и только о версии, которая сейчас в канале и новее
+// установленной. Удачная проверка новой версии не нашла (выпуск откатили) — запись снимается. Отметка «прочитано»
+// хранится по id записи и остаётся: если ту же версию вернут в канал, запись появится с прежней отметкой.
+void NewsModel::clearUpdateNotification()
+{
+    if (!m_updateItem.has_value())
+        return;
+
+    if (m_items.isEmpty() || !m_items.first().isUpdate) {
+        // Запись об обновлении не первой строкой — такого быть не должно (см. updateModel); собираем список заново.
+        m_updateItem.reset();
+        updateModel();
+        return;
+    }
+
+    beginRemoveRows(QModelIndex(), 0, 0);
+    m_items.removeFirst();
+    m_updateItem.reset();
+    // Номер открытой записи — номер строки: остальные строки поднялись на одну. Если открыта была сама запись об
+    // обновлении, открытой больше не считается ни одна строка; страница записи при этом показывает свою копию данных, и
+    // сигнал ей не посылается: по нему она перечитала бы пустоту.
+    const bool sameItemStillProcessed = m_processedIndex > 0;
+    m_processedIndex = sameItemStillProcessed ? m_processedIndex - 1 : -1;
+    endRemoveRows();
+
+    if (sameItemStillProcessed)
+        emit processedIndexChanged(m_processedIndex);
+    emit hasUnreadChanged();
 }
 
 void NewsModel::updateModel()

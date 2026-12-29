@@ -541,5 +541,13 @@ void CoreSignalHandlers::initUpdateFoundHandler()
         m_coreController->m_newsModel->setUpdateNotification(
                 updateId, m_coreController->m_updateUiController->getHeaderText(), m_coreController->m_updateUiController->getChangelogText());
     });
+    // В новостях не больше одной записи об обновлении, и только о версии, которая сейчас в канале и новее
+    // установленной: найдена другая версия — запись заменяется (setUpdateNotification), удачная проверка новой версии
+    // не нашла (выпуск откатили) — запись снимается. После неудачной проверки (сервер не ответил) запись остаётся.
+    connect(updateUi, &UpdateUiController::updateCheckFinished, this, [this](bool found, bool, const QString &error) {
+        if (!found && error.isEmpty()) {
+            m_coreController->m_newsModel->clearUpdateNotification();
+        }
+    });
 }
 

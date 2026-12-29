@@ -42,6 +42,7 @@ public:
 
     void setNewsList(const QJsonArray &items);
     void setUpdateNotification(const QString &id, const QString &title, const QString &content);
+    void clearUpdateNotification();
     bool hasUnread() const;
 
     int rowCount(const QModelIndex &parent = QModelIndex()) const override;
