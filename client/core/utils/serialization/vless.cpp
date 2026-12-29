@@ -74,7 +74,9 @@ QJsonObject Deserialize(const QString &str, QString *alias, QString *errMessage)
     }
 
     // fetch remarks
-    const auto remarks = url.fragment();
+    // NvoVPN 29.12.2026: имя берём полностью раскодированным. Без уточнения QUrl оставляет часть знаков в процентной записи
+    // (скобки — «%28» и «%29»), и в таком виде имя сервера попадало в уведомление Android.
+    const auto remarks = url.fragment(QUrl::FullyDecoded);
     if (!remarks.isEmpty())
     {
         *alias = remarks;
