@@ -123,6 +123,11 @@ QString UpdateController::platformKey()
 #endif
 }
 
+bool UpdateController::hasUpdateChannel()
+{
+    return !platformKey().isEmpty();
+}
+
 void UpdateController::fetchAppcast(int urlIdx)
 {
     if (platformKey().isEmpty()) {

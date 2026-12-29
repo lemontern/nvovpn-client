@@ -1,11 +1,15 @@
 #include "coreSignalHandlers.h"
 
+#include <QGuiApplication>
+#include <QQmlApplicationEngine>
 #include <QTimer>
+#include <QWindow>
 
 #include "core/utils/selfhosted/sshSession.h"
 #include "core/utils/errorCodes.h"
 #include "core/utils/routeModes.h"
 #include "core/controllers/coreController.h"
+#include "core/controllers/updatePromptScheduler.h"
 #include "core/repositories/secureServersRepository.h"
 #include "core/utils/serverConfigUtils.h"
 #include "core/repositories/secureAppSettingsRepository.h"
@@ -468,14 +472,74 @@ void CoreSignalHandlers::initUpdateFoundHandler()
     // 01.10.2026 (аудит D-1): на десктопе проверка висела на fetchNewsFinished — новости запрашиваются только для
     // серверов Amnezia-шлюза, которых у NvoVPN нет, поэтому с Windows/macOS к appcast не было ни одного запроса.
     // Теперь тот же таймер на всех платформах.
-    QTimer::singleShot(8000, m_coreController->m_updateUiController, &UpdateUiController::checkForUpdates);
+    // 29.12.2026: проверка была одна за запуск приложения — кто держит его открытым сутками, об обновлении не узнавал
+    // до перезапуска. Первую проверку (те же 8 секунд после старта), повторные и момент показа окна теперь ведёт
+    // UpdatePromptScheduler; правила описаны в его заголовке. Кнопка «Проверить обновления» работает как раньше.
+    auto *updateUi = m_coreController->m_updateUiController;
+    auto *scheduler = new UpdatePromptScheduler(this);
 
-    connect(m_coreController->m_updateUiController, &UpdateUiController::updateFound, this, [this]() {
+    connect(scheduler, &UpdatePromptScheduler::checkRequested, updateUi, &UpdateUiController::checkForUpdates);
+    connect(updateUi, &UpdateUiController::updateCheckFinished, scheduler,
+            [scheduler, updateUi](bool found, bool manual, const QString &error) {
+                scheduler->onCheckFinished(found, manual, error, updateUi->getVersion());
+            });
+    connect(scheduler, &UpdatePromptScheduler::promptRequested, this,
+            [this]() { emit m_coreController->m_pageController->showChangelogDrawer(); });
+
+    // Подключение. Переходные состояния слоя — уровень: пока они длятся, окно ждёт. Нажатие кнопки подключения и
+    // начало или конец запроса к серверу — события: после них тишина отсчитывается заново. Признак «занято» уровнем
+    // не считается намеренно: застрявший признак запер бы окно навсегда.
+    auto *connectionUi = m_coreController->m_connectionUiController;
+    connect(connectionUi, &ConnectionUiController::connectionStateChanged, scheduler,
+            [scheduler, connectionUi]() { scheduler->setConnectionInProgress(connectionUi->isConnectionInProgress()); });
+    scheduler->setConnectionInProgress(connectionUi->isConnectionInProgress());
+    connect(m_coreController->m_nvoApiController, &NvoApiController::connectGenerationChanged, scheduler,
+            &UpdatePromptScheduler::noteConnectionActivity);
+    connect(m_coreController->m_nvoApiController, &NvoApiController::busyChanged, scheduler,
+            &UpdatePromptScheduler::noteConnectionActivity);
+
+    // Приложение на экране. На телефоне достаточно того, что приложение активно. На компьютере этого мало:
+    // приложение активно и пока открыто меню значка в трее, а на macOS — и при закрытом главном окне. Поэтому
+    // там нужно ещё, чтобы главное окно было показано и ввод был именно в нём. Окно обновления, открытое в свёрнутом
+    // приложении, никто не увидит, а DrawerType2 закроет его при следующей смене состояния приложения.
+#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
+    const auto refreshAppVisible = [scheduler]() {
+        scheduler->setAppVisible(QGuiApplication::applicationState() == Qt::ApplicationActive);
+    };
+#else
+    QQmlApplicationEngine *engine = m_coreController->m_engine;
+    const auto refreshAppVisible = [engine, scheduler]() {
+        const QWindow *mainWindow = engine ? qobject_cast<QWindow *>(engine->rootObjects().value(0)) : nullptr;
+        scheduler->setAppVisible(QGuiApplication::applicationState() == Qt::ApplicationActive && mainWindow
+                                 && mainWindow->isVisible() && QGuiApplication::focusWindow() == mainWindow);
+    };
+    // Главное окно создаётся позже этих обработчиков. За его показом и скрытием следим отдельно: не каждая
+    // платформа снимает ввод со скрытого окна.
+    const auto watchMainWindow = [scheduler, refreshAppVisible](QObject *object) {
+        if (auto *window = qobject_cast<QWindow *>(object)) {
+            QObject::connect(window, &QWindow::visibleChanged, scheduler, refreshAppVisible);
+            refreshAppVisible();
+        }
+    };
+    if (engine) {
+        connect(engine, &QQmlApplicationEngine::objectCreated, scheduler, watchMainWindow);
+        watchMainWindow(engine->rootObjects().value(0));
+    }
+#endif
+    connect(qGuiApp, &QGuiApplication::applicationStateChanged, scheduler, refreshAppVisible);
+    connect(qGuiApp, &QGuiApplication::focusWindowChanged, scheduler, refreshAppVisible);
+    refreshAppVisible();
+
+    if (UpdateController::hasUpdateChannel()) {
+        scheduler->start();
+    }
+
+    // Запись об обновлении в списке новостей появляется сразу, как версия найдена; окно показывает планировщик.
+    connect(updateUi, &UpdateUiController::updateFound, this, [this]() {
         const QString version = m_coreController->m_updateUiController->getVersion();
         const QString updateId = version.isEmpty() ? QStringLiteral("update") : QStringLiteral("update-%1").arg(version);
         m_coreController->m_newsModel->setUpdateNotification(
                 updateId, m_coreController->m_updateUiController->getHeaderText(), m_coreController->m_updateUiController->getChangelogText());
-        emit m_coreController->m_pageController->showChangelogDrawer();
     });
 }
 

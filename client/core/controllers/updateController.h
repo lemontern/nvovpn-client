@@ -17,6 +17,7 @@ public:
     QString getRawChangelogText() const;
     QString getReleaseDate() const;
     QString getVersion() const;
+    static bool hasUpdateChannel();             // 29.12.2026: есть ли на этой платформе канал обновлений (см. platformKey)
 
 public slots:
     void checkForUpdates();
