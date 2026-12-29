@@ -1144,6 +1144,7 @@ void NvoApiController::reconnectSamePath(bool afterDeath)
 //                  детектор зависаний считает tunnel_up доказательством рабочей связи.
 //   tunnel_dead  — туннель был поднят, но данные не идут (probe_fail) или он оборвался сам (tunnel_lost).
 //   switch       — переход awg → запасной путь; ok = запасной путь прошёл пробу; reason — почему ушли с awg.
+//                  С 29.12.2026 за удачным switch следом идёт tunnel_up запасного пути.
 //   connect_fail — попытка закончилась без рабочего туннеля.
 // У tunnel_dead, switch и connect_fail есть поле phase: connect — первичное подключение (с нажатия «Подключить»
 // туннель ещё не проходил пробу), session — данные уже шли. По нему сервер отделяет первичный уход awg → VLESS
@@ -1231,7 +1232,9 @@ bool NvoApiController::finishSwitch(bool ok)
     m_switchReason.clear();
     m_switchPhase.clear();
     m_switchStartMs = -1;
-    m_pendingUpMs = -1;   // подъём запасного пути учтён событием switch, отдельного tunnel_up у него нет
+    // Время подъёма запасного пути здесь больше не нужно: при удаче его уже взял вызывающий, чтобы следом за
+    // switch поставить в очередь tunnel_up (flushConnectionEvents); при неудаче tunnel_up не положен.
+    m_pendingUpMs = -1;
     return true;
 }
 
@@ -1307,9 +1310,15 @@ void NvoApiController::flushConnectionEvents()
 {
     // Сюда приходим после успешной пробы сквозь туннель: данные идут.
     m_lastDeadReason.clear();
-    if (!finishSwitch(true) && m_pendingUpMs >= 0) {
+    // 29.12.2026: tunnel_up уходит и после удачного перехода на запасной путь — следом за его switch, с путём,
+    // по которому пошли данные, и временем подъёма именно этого пути. Раньше подъём запасного пути учитывался
+    // только событием switch, и подключение, прошедшее через любой переход (AmneziaWG → VLESS, путь → путь),
+    // сервер видел как «туннель не поднялся». finishSwitch() время подъёма сбрасывает, поэтому берём его заранее.
+    const qint64 upMs = m_pendingUpMs;
+    const bool switched = finishSwitch(true);
+    if (upMs >= 0) {
         QJsonObject fields { { QStringLiteral("proto"), m_currentPath },
-                             { QStringLiteral("ms"), int(m_pendingUpMs) } };
+                             { QStringLiteral("ms"), int(upMs) } };
         if (m_lastConnectServerId >= 0) {
             fields.insert(QStringLiteral("server_id"), m_lastConnectServerId);
         }
@@ -1319,7 +1328,8 @@ void NvoApiController::flushConnectionEvents()
         }
         queueConnectionEvent(QStringLiteral("tunnel_up"), fields);
 #if !defined(Q_OS_ANDROID)
-        if (m_lastProtocol == QStringLiteral("vless") && m_currentPath == m_serverFirstPath) {
+        // После перехода памятью удачного пути распорядился сам finishSwitch(): здесь её не трогаем.
+        if (!switched && m_lastProtocol == QStringLiteral("vless") && m_currentPath == m_serverFirstPath) {
             forgetPath(m_lastConnectServerId);   // первый путь сервера у этого человека работает — память запасного не нужна
         }
 #endif
