@@ -6,6 +6,12 @@
 // входящие соединения только на локальном адресе, без ссылок на файлы сертификатов и ключей.
 // Клиент собирает конфиг из ссылки vless:// (client/core/utils/serialization/vless.cpp): один
 // входящий socks на 127.0.0.1 и один исходящий — такой конфиг проходит без изменений по смыслу.
+//
+// 29.12.2026: принимается только то, что формирует клиент, и только в точном написании. Ядро xray сопоставляет
+// названия разделов и полей иначе, чем сравнение строк: без учёта регистра. Поэтому на верхнем уровне и у
+// входящих допустимы только перечисленные ключи, любой другой ключ — отказ. Исходящие не фильтруются (там
+// настройки транспорта, которые задаёт сервер), кроме ссылок на файлы.
+// Ядру уходит JSON, пересобранный здесь, а не исходный текст: что проверено, то и запускается.
 
 #include <QByteArray>
 #include <QJsonArray>
@@ -27,11 +33,13 @@ inline bool isLocalListenAddress(const QString &listen)
             || v == QLatin1String("localhost");
 }
 
-// Есть ли на любой глубине ключ, который xray читает как путь к файлу.
+// Есть ли на любой глубине ключ, который xray читает как путь к файлу (certificateFile, keyFile, masterKeyLog).
+// Названия сравниваются так же, как их сопоставляет ядро: без учёта регистра и с приведением знаков, которые
+// Юникод приравнивает к латинским буквам (toCaseFolded, а не toLower).
 inline bool hasFileReference(const QJsonValue &value, int depth = 0)
 {
-    static const QSet<QString> fileKeys { QStringLiteral("certificateFile"), QStringLiteral("keyFile"),
-                                          QStringLiteral("masterKeyLog") };
+    static const QSet<QString> fileKeys { QStringLiteral("certificatefile"), QStringLiteral("keyfile"),
+                                          QStringLiteral("masterkeylog") };
     if (depth > 64) {
         return true; // клиент NvoVPN такой вложенности не создаёт
     }
@@ -40,7 +48,7 @@ inline bool hasFileReference(const QJsonValue &value, int depth = 0)
         for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
             const QJsonValue item = it.value();
             const bool empty = item.isNull() || item.isUndefined() || (item.isString() && item.toString().isEmpty());
-            if (fileKeys.contains(it.key()) && !empty) {
+            if (fileKeys.contains(it.key().toCaseFolded()) && !empty) {
                 return true;
             }
             if (hasFileReference(item, depth + 1)) {
@@ -98,6 +106,16 @@ inline QByteArray guardedXrayConfig(const QString &config, QString *reason = nul
     }
     QJsonObject root = document.object();
 
+    // Разделы верхнего уровня: только те, что формирует клиент, в точном написании. Всё прочее, что знает ядро
+    // (routing, dns, policy, api, metrics, stats, reverse, fakeDns, observatory, burstObservatory, transport,
+    // version), клиенту не нужно, а часть из этого даёт управление ядром на ходу или новые входящие.
+    static const QSet<QString> rootKeys { QStringLiteral("log"), QStringLiteral("inbounds"), QStringLiteral("outbounds") };
+    for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
+        if (!rootKeys.contains(it.key())) {
+            return reject("config has a section the client does not use");
+        }
+    }
+
     // Журнал: остаётся только уровень. Вывод xray служба и так получает через свой обработчик журнала.
     if (root.contains(QStringLiteral("log"))) {
         static const QSet<QString> levels { QStringLiteral("debug"), QStringLiteral("info"), QStringLiteral("warning"),
@@ -110,17 +128,29 @@ inline QByteArray guardedXrayConfig(const QString &config, QString *reason = nul
         root.insert(QStringLiteral("log"), log);
     }
 
-    // Входящие: только на локальном адресе; если адрес не указан, ставим 127.0.0.1.
+    // Входящие: только socks (к нему подключается tun2socks) и только на локальном адресе; если адрес не указан,
+    // ставим локальный. Ключи — только те, что пишет клиент: поле в другом написании прошло бы мимо проверок
+    // ниже, а настройки транспорта входящему клиента не нужны вовсе.
     if (root.contains(QStringLiteral("inbounds"))) {
         if (!root.value(QStringLiteral("inbounds")).isArray()) {
             return reject("inbounds is not an array");
         }
+        static const QSet<QString> inboundKeys { QStringLiteral("listen"),   QStringLiteral("port"), QStringLiteral("protocol"),
+                                                 QStringLiteral("settings"), QStringLiteral("tag"),  QStringLiteral("sniffing") };
         QJsonArray inbounds = root.value(QStringLiteral("inbounds")).toArray();
         for (int i = 0; i < inbounds.size(); ++i) {
             if (!inbounds.at(i).isObject()) {
                 return reject("inbound is not an object");
             }
             QJsonObject inbound = inbounds.at(i).toObject();
+            for (auto it = inbound.constBegin(); it != inbound.constEnd(); ++it) {
+                if (!inboundKeys.contains(it.key())) {
+                    return reject("inbound has a field the client does not use");
+                }
+            }
+            if (inbound.value(QStringLiteral("protocol")).toString() != QLatin1String("socks")) {
+                return reject("inbound is not socks");
+            }
             const QJsonValue listen = inbound.value(QStringLiteral("listen"));
             const bool missing = listen.isUndefined() || listen.isNull() || (listen.isString() && listen.toString().isEmpty());
             if (missing) {
@@ -131,6 +161,19 @@ inline QByteArray guardedXrayConfig(const QString &config, QString *reason = nul
             }
         }
         root.insert(QStringLiteral("inbounds"), inbounds);
+    }
+
+    // Исходящие: массив объектов. Содержимое задаёт сервер (в том числе настройки транспорта), оно не фильтруется.
+    if (root.contains(QStringLiteral("outbounds"))) {
+        if (!root.value(QStringLiteral("outbounds")).isArray()) {
+            return reject("outbounds is not an array");
+        }
+        const QJsonArray outbounds = root.value(QStringLiteral("outbounds")).toArray();
+        for (const QJsonValue &outbound : outbounds) {
+            if (!outbound.isObject()) {
+                return reject("outbound is not an object");
+            }
+        }
     }
 
     if (xrayguard::hasFileReference(root)) {
