@@ -29,6 +29,9 @@ class NvoApiController : public QObject
 
     Q_PROPERTY(bool isAuthenticated READ isAuthenticated NOTIFY authenticationChanged)
     Q_PROPERTY(bool isBusy READ isBusy NOTIFY busyChanged)
+    // 29.12.2026: попытка подключения ждёт ответа сервера на запрос конфигурации. Туннеля в это время ещё нет;
+    // по этому признаку главная кнопка принимает нажатие как отмену попытки (раньше она всё ожидание была выключена).
+    Q_PROPERTY(bool connectPending READ connectPending NOTIFY connectPendingChanged)
     Q_PROPERTY(QString userName READ userName NOTIFY userChanged)
     Q_PROPERTY(QString userEmail READ userEmail NOTIFY userChanged)
     Q_PROPERTY(bool hasSubscription READ hasSubscription NOTIFY subscriptionChanged)
@@ -58,6 +61,7 @@ public:
 
     bool isAuthenticated() const;
     bool isBusy() const;
+    bool connectPending() const;
     QString userName() const;
     QString userEmail() const;
     bool hasSubscription() const;
@@ -166,6 +170,7 @@ public slots:
 signals:
     void authenticationChanged();
     void busyChanged();
+    void connectPendingChanged();
     void userChanged();
     void subscriptionChanged();
     void selectedServerChanged();
@@ -217,6 +222,7 @@ private:
     void recordAwgFailure(int serverId);        // пометить провал awg на сервере (для VLESS-first)
     void clearAwgFailure(int serverId);         // снять метку (awg снова встал)
     void setBusy(bool busy);
+    void setConnectPending(bool pending);
     void setToken(const QString &token);
     // 03.12.2026: вход не зависит от системного хранилища ключей (Windows Credential Manager, Android KeyStore,
     // Keychain). setToken() держит токен в памяти; в хранилище он уходит отдельным шагом — после смены экрана
@@ -275,6 +281,7 @@ private:
     int m_subDaysRemaining = 0;
     int m_selectedServerId = -1;
     bool m_busy = false;
+    bool m_connectPending = false;               // запрос конфигурации в пути; не переживает «занято» (см. setBusy)
     bool m_onboardingDone = false;
     QStringList m_favoriteCountries;
 

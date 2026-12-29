@@ -347,6 +347,7 @@ NvoApiController::NvoApiController(SecureQSettings *settings, NvoServersModel *s
 
 bool NvoApiController::isAuthenticated() const { return !m_token.isEmpty(); }
 bool NvoApiController::isBusy() const { return m_busy; }
+bool NvoApiController::connectPending() const { return m_connectPending; }
 int NvoApiController::stealthMode() const { return m_stealthMode; }
 bool NvoApiController::inStartupGrace() const { return m_startupGrace; }
 bool NvoApiController::lastConnectViaStealth() const { return m_lastConnectViaStealth; }
@@ -1695,9 +1696,22 @@ void NvoApiController::setBusy(bool busy)
         m_busy = busy;
         emit busyChanged();
     }
+    if (!busy) {
+        // Ожидание ответа на запрос конфигурации кончается только здесь: успех, отказ, ошибка, отмена и выход из
+        // аккаунта снимают «занято», а шаги той же попытки (другая база API, следующий сервер) его не трогают.
+        setConnectPending(false);
+    }
     if (!busy && m_restoreAfterBusy) {
         m_restoreAfterBusy = false;
         QTimer::singleShot(0, this, &NvoApiController::restoreSavedLogin);
+    }
+}
+
+void NvoApiController::setConnectPending(bool pending)
+{
+    if (m_connectPending != pending) {
+        m_connectPending = pending;
+        emit connectPendingChanged();
     }
 }
 
@@ -2160,6 +2174,7 @@ void NvoApiController::requestConfig(int serverId, const QString &protocol)
     // Путь для событий подключения: пока сервер не ответил — запрошенный протокол, после ответа его уточнит publishServiceExtras.
     m_currentPath = viaStealth ? QStringLiteral("vless") : QStringLiteral("awg");
     setBusy(true);
+    setConnectPending(true);   // до ответа сервера нажатие главной кнопки отменяет попытку
     const int startBase = m_apiBaseIdx;
 #ifdef AMNEZIA_DESKTOP
     QJsonObject body { { "server_id", serverId }, { "protocol", protocol },

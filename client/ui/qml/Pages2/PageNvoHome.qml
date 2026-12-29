@@ -28,6 +28,10 @@ PageType {
     // но isConnectionInProgress true → сессия ещё активна, тап должен ОТКЛЮЧАТЬ, а не «включать».
     // Используем isConnectionInProgress (состояние соединения), НЕ общий busy (тот включает и API-запросы).
     readonly property bool connectionActive: connected || ConnectionController.isConnectionInProgress
+    // 29.12.2026: попытка подключения ждёт ответа сервера. Туннеля ещё нет (connectionActive ложно), а общий busy
+    // истинен: раньше кнопка в это время была выключена, нажатие пропадало, и после ответа туннель поднимался.
+    // Теперь нажатие в это время отменяет попытку.
+    readonly property bool connectPending: NvoApi.connectPending
 
     // §12.7: авто-подключение при запуске (один раз за сессию экрана), если включено в настройках.
     property bool autoConnectTried: false
@@ -40,12 +44,15 @@ PageType {
 
     function toggleConnection() {
         // То же, что тап по щиту: пока сессия активна — отключить/отменить, иначе подключить.
-        if (!(root.connectionActive || !root.busy)) {
+        if (!(root.connectionActive || root.connectPending || !root.busy)) {
             return
         }
         if (root.connectionActive) {
             // Именно ByUser: осознанное отключение/отмена не должно уводить на VLESS, в отличие от обрыва.
             ConnectionController.closeConnectionByUser()
+        } else if (root.connectPending) {
+            // Туннеля ещё нет, снимать нечего: отменяется сама попытка, ответ сервера будет отброшен.
+            NvoApi.cancelConnectAttempt()
         } else {
             NvoApi.connectToSelected()
         }
@@ -398,7 +405,8 @@ PageType {
                 // ВСЕГДА, чтобы можно было отключить/отменить. У VLESS-CDN isConnected на миг мигает в
                 // false при пересоздании WS; раньше `enabled: connected || !busy` в этот миг давал DISABLED
                 // → тап «Отключить» проглатывался. Теперь опираемся на connectionActive.
-                enabled: root.connectionActive || !root.busy
+                // 29.12.2026: и пока попытка ждёт ответа сервера — нажатие её отменяет.
+                enabled: root.connectionActive || root.connectPending || !root.busy
                 hoverEnabled: true
                 onClicked: root.toggleConnection()
             }
