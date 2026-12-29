@@ -103,11 +103,8 @@ extension PacketTunnelProvider {
         let hasTlsAuthClose = configString.contains("</tls-auth>")
         ovpnLog(.info, title: "ConfigFlags", message: "tls-auth open=\(hasTlsAuthOpen) close=\(hasTlsAuthClose)")
 
-        let lines = configString.split(separator: "\n")
-        let head = lines.prefix(10).joined(separator: "\n")
-        let tail = lines.suffix(10).joined(separator: "\n")
-        ovpnLog(.debug, title: "ConfigHead", message: head)
-        ovpnLog(.debug, title: "ConfigTail", message: tail)
+        // NvoVPN: содержимое конфига в журнал не выводится — в его начале адрес сервера, в конце ключи. Только размер.
+        ovpnLog(.debug, title: "ConfigLines", message: "lines=\(configString.split(separator: "\n").count)")
 
         if hasTlsAuthOpen && hasTlsAuthClose {
             ovpnLog(.info, title: "TLSAuthSanitized", message: "preserve original tls-auth block")
@@ -153,14 +150,8 @@ extension PacketTunnelProvider {
             normalizedConfig.append("\n")
         }
         let normalizedLines = normalizedConfig.split(whereSeparator: \.isNewline)
-        let normalizedTail = normalizedLines.suffix(10).joined(separator: "\n")
-        ovpnLog(.debug, title: "ConfigTailSanitized", message: normalizedTail)
-        let redirectLines = normalizedLines
-            .map(String.init)
-            .filter { $0.lowercased().contains("redirect-gateway") }
-        if !redirectLines.isEmpty {
-            ovpnLog(.info, title: "ConfigRedirect", message: redirectLines.joined(separator: " | "))
-        }
+        let redirectLineCount = normalizedLines.filter { $0.lowercased().contains("redirect-gateway") }.count
+        ovpnLog(.debug, title: "ConfigSanitized", message: "lines=\(normalizedLines.count) redirectGatewayLines=\(redirectLineCount)")
         let controlScalars = normalizedConfig.unicodeScalars.filter {
             ($0.value < 0x20 && $0 != "\n" && $0 != "\r" && $0 != "\t")
         }
@@ -168,14 +159,14 @@ extension PacketTunnelProvider {
             ovpnLog(.error, title: "ConfigChars", message: "nonPrintableControlCount=\(controlScalars.count)")
         }
 #if os(macOS)
-        let dumpBaseURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dumpURL = dumpBaseURL.appendingPathComponent("amnezia_ovpn_adapter_config.conf")
-        do {
-            try normalizedConfig.write(to: dumpURL, atomically: true, encoding: .utf8)
-            ovpnLog(.info, title: "ConfigDump", message: "path=\(dumpURL.path) bytes=\(normalizedConfig.utf8.count)")
-        } catch {
-            ovpnLog(.error, title: "ConfigDump", message: "write failed: \(error.localizedDescription)")
+        // NvoVPN: раньше сюда, в каталог кэша, записывалась отладочная копия конфига целиком, с ключами; её никто не
+        // читал (адаптер получает конфиг из памяти, см. ниже). Копию больше не пишем, а оставшуюся от прежних версий
+        // удаляем — из обоих мест, куда она могла попасть.
+        let dumpName = "amnezia_ovpn_adapter_config.conf"
+        var dumpDirectories = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
+        dumpDirectories.append(FileManager.default.temporaryDirectory)
+        for directory in dumpDirectories {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(dumpName))
         }
 #endif
         let sanitizedData = Data(normalizedConfig.utf8)
