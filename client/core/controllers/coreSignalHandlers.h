@@ -25,7 +25,6 @@ private:
     void initPassphraseRequestHandler();
     void initTranslationsUpdatedHandler();
     void initLanguageHandler();
-    void initAutoConnectHandler();
     void initAmneziaDnsToggledHandler();
     void initServersModelUpdateHandler();
     void initClientManagementModelUpdateHandler();

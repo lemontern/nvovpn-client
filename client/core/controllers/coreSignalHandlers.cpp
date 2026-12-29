@@ -74,7 +74,11 @@ void CoreSignalHandlers::initAllHandlers()
     initPassphraseRequestHandler();
     initTranslationsUpdatedHandler();
     initLanguageHandler();
-    initAutoConnectHandler();
+    // 29.12.2026: автоподключение при запуске ведёт только главный экран (PageNvoHome: список серверов загружен →
+    // NvoApi.connectToSelectedAuto()), то есть через запрос к серверу. Прежний обработчик через секунду после
+    // запуска звал ConnectionUiController::toggleConnection(): без запроса к серверу поднимал конфигурацию,
+    // сохранённую при прошлом подключении (без путей сервера, без сторожей и без событий), а если туннель к этому
+    // моменту уже был поднят — снимал его. Тумблер в настройках остаётся: он включает автоподключение экрана.
     initAmneziaDnsToggledHandler();
     initServersModelUpdateHandler();
     initClientManagementModelUpdateHandler();
@@ -260,14 +264,6 @@ void CoreSignalHandlers::initLanguageHandler()
     connect(m_coreController->m_settingsUiController, &SettingsUiController::appLanguageChanged, m_coreController->m_languageUiController, [this]() {
         m_coreController->m_languageUiController->onAppLanguageChanged(m_coreController->m_settingsController->getAppLanguage());
     });
-}
-
-void CoreSignalHandlers::initAutoConnectHandler()
-{
-    if (m_coreController->m_settingsUiController->isAutoConnectEnabled()
-        && !m_coreController->m_serversController->getDefaultServerId().isEmpty()) {
-        QTimer::singleShot(1000, this, [this]() { m_coreController->m_connectionUiController->toggleConnection(); });
-    }
 }
 
 void CoreSignalHandlers::initAmneziaDnsToggledHandler()
