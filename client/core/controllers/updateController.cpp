@@ -228,6 +228,12 @@ void UpdateController::handleNetworkError(QNetworkReply* reply, const QString& o
 
 void UpdateController::runInstaller()
 {
+    // 29.12.2026: окно обновления и запись об обновлении в новостях могут пережить откат выпуска. Версию и ссылку к
+    // этому времени уже перезаписала последняя проверка, и «Обновить» поставило бы ту же или более старую версию.
+    if (!isNewVersionAvailable()) {
+        logger.warning() << "Установка обновления отменена: версия в канале" << m_version << "не новее установленной" << APP_VERSION;
+        return;
+    }
     if (m_downloadUrl.isEmpty()) {
         logger.error() << "Download URL is empty";
         return;
