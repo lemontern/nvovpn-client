@@ -66,6 +66,35 @@ inline bool hasFileReference(const QJsonValue &value, int depth = 0)
     return false;
 }
 
+// Есть ли на любой глубине строковое значение с приставкой «env:». Адрес или порт с такой приставкой ядро заменяет
+// значением переменной окружения процесса — здесь это процесс службы. Клиент таких значений не создаёт.
+// Сравнение точное, как в ядре.
+inline bool hasEnvReference(const QJsonValue &value, int depth = 0)
+{
+    if (depth > 64) {
+        return true; // клиент NvoVPN такой вложенности не создаёт
+    }
+    if (value.isString()) {
+        return value.toString().startsWith(QLatin1String("env:"));
+    }
+    if (value.isObject()) {
+        const QJsonObject object = value.toObject();
+        for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+            if (hasEnvReference(it.value(), depth + 1)) {
+                return true;
+            }
+        }
+    } else if (value.isArray()) {
+        const QJsonArray array = value.toArray();
+        for (const QJsonValue &item : array) {
+            if (hasEnvReference(item, depth + 1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Адрес сервера из первого исходящего подключения: settings.vnext[0].address, settings.servers[0].address
 // или settings.address. Пусто, если такого подключения в конфиге нет.
 inline QString firstOutboundAddress(const QByteArray &configJson)
@@ -178,6 +207,9 @@ inline QByteArray guardedXrayConfig(const QString &config, QString *reason = nul
 
     if (xrayguard::hasFileReference(root)) {
         return reject("config refers to a file");
+    }
+    if (xrayguard::hasEnvReference(root)) {
+        return reject("config refers to the environment");
     }
 
     return QJsonDocument(root).toJson(QJsonDocument::Compact);
