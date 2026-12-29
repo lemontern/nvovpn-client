@@ -519,6 +519,8 @@ void CoreController::initControllers()
     // шаги сторожа), отменяется. Отложенные вызовы сверяют поколение попытки и после его смены не срабатывают.
     connect(m_connectionUiController, &ConnectionUiController::userCloseRequested, m_nvoApiController,
             &NvoApiController::cancelConnectAttempt);
+    connect(m_connectionUiController, &ConnectionUiController::userConnectRequested, this,
+            &CoreController::onUserConnectRequested);
     connect(m_nvoApiController, &NvoApiController::connectGenerationChanged, this, [this]() {
         stopAwgWatch();
         m_stealthFallbackPending = false;
@@ -607,6 +609,31 @@ void CoreController::initControllers()
                     }
                 }
             });
+}
+
+// 29.12.2026: человек просит подключить не главной кнопкой. Раньше такие входы поднимали конфигурацию, сохранённую
+// при прошлом подключении, мимо сервера. Теперь решения те же, что у главной кнопки (PageNvoHome.qml,
+// toggleConnection()): попытка ждёт ответа сервера — переключатель её отменяет, а вход, который переключателем не
+// является, её не трогает (она и так идёт); приложение занято другим запросом — ничего; иначе — обычная попытка
+// через сервер. Без входа в учётную запись показываем главное окно: человек увидит экран входа.
+void CoreController::onUserConnectRequested(bool toggled)
+{
+    if (!m_nvoApiController->isAuthenticated()) {
+        emit m_pageController->raiseMainWindow();
+        return;
+    }
+    if (m_connectionUiController->isConnected() || m_connectionUiController->isConnectionInProgress()) {
+        return;   // туннель уже есть либо поднимается или снимается: подключать нечего
+    }
+    if (m_nvoApiController->connectPending()) {
+        if (toggled) {
+            m_nvoApiController->cancelConnectAttempt();
+        }
+        return;
+    }
+    if (!m_nvoApiController->isBusy()) {
+        m_nvoApiController->connectToSelected();
+    }
 }
 
 // Туннель «подключён», а данные не идут (проба сквозь него не прошла). До 12.12.2026 этот код стоял прямо в обработчике

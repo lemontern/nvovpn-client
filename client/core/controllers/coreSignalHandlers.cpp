@@ -324,6 +324,8 @@ void CoreSignalHandlers::initAppSplitTunnelingModelUpdateHandler()
     connect(m_coreController->m_appSettingsRepository, &SecureAppSettingsRepository::appsRouteModeChanged, m_coreController->m_appSplitTunnelingUiController, &AppSplitTunnelingUiController::updateModel);
 }
 
+// 29.12.2026: сигнал prepareConfig в приложении больше никто не испускает — переключатель подключения ведёт
+// оркестратор (CoreController::onUserConnectRequested). Цепочка ниже осталась от прежнего пути и не запускается.
 void CoreSignalHandlers::initPrepareConfigHandler()
 {
     connect(m_coreController->m_connectionUiController, &ConnectionUiController::prepareConfig, this, [this]() {

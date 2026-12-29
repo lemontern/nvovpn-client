@@ -263,6 +263,8 @@ private:
     // Туннель «подключён», а данные не идут: следующий путь, следующий сервер («Авто») либо честный статус.
     // tunnelDown — туннель уже снят (его снял сторож живости, чтобы проверить сеть): снимать и ждать маршрут не нужно.
     void handleDeadTunnel(bool tunnelDown);
+    // 29.12.2026: просьба подключить не от главной кнопки (см. ConnectionUiController::userConnectRequested).
+    void onUserConnectRequested(bool toggled);
     // Вторая половина того же: пути этого сервера кончились (или их нет) — следующий сервер в «Авто» либо ошибка.
     void continueDeadTunnelOnAnotherServer(bool tunnelDown);
     // Android: окно отдало перебор путей службе и ждёт исхода (см. servicePathHandover.h).

@@ -168,31 +168,19 @@ QString ConnectionUiController::connectionStateText() const
     return m_connectionStateText;
 }
 
+// 29.12.2026: переключатель для входов помимо главной кнопки — это кнопка Start геймпада на Android
+// (connectButtonClicked). Туннель поднят, поднимается или снимается — отключение как действие человека: раньше оно
+// шло без отметки, и оркестратор мог принять его за обрыв. Иначе просьба подключить уходит оркестратору
+// (CoreController::onUserConnectRequested), и он запрашивает конфигурацию у сервера. Раньше здесь через
+// prepareConfig поднималась конфигурация, сохранённая при прошлом подключении, — без запроса к серверу, то есть
+// без путей сервера, без сторожей и без событий.
 void ConnectionUiController::toggleConnection()
 {
-    if (m_state == Vpn::ConnectionState::Preparing) {
-        emit preparingConfig();
+    if (isConnectionInProgress() || isConnected()) {
+        closeConnectionByUser();
         return;
     }
-
-    if (isConnectionInProgress()) {
-        closeConnection();
-    } else if (isConnected()) {
-        closeConnection();
-    } else {
-        const QString serverId = m_serversController->getDefaultServerId();
-        if (serverId.isEmpty()) {
-            return;
-        }
-
-        const ErrorCode errorCode = m_connectionController->isConnectionSupported(serverId);
-        if (errorCode != ErrorCode::NoError) {
-            notifyConnectionBlocked(errorCode);
-            return;
-        }
-
-        emit prepareConfig();
-    }
+    emit userConnectRequested(true);
 }
 
 void ConnectionUiController::notifyConnectionBlocked(ErrorCode errorCode)
