@@ -72,6 +72,15 @@ void UpdatePromptScheduler::onCheckFinished(bool found, bool manual, const QStri
     // Неудачная проверка (ни один вход не ответил) повторяется раньше: после пробуждения сеть появляется не сразу.
     m_nextCheckAt = now + (error.isEmpty() ? m_timing.recheckSecs : m_timing.retrySecs);
     if (!found) {
+        if (error.isEmpty() && m_promptPending) {
+            // Удачная проверка новой версии не нашла: выпуск могли откатить. UpdateController после такой проверки
+            // уже держит версию и ссылку из канала, и отложенное окно показало бы их — по «Обновить» поставилась бы
+            // не новая версия. После неудачной проверки (сервер не ответил) прежние данные целы, окно продолжает ждать.
+            m_promptPending = false;
+            m_pendingVersion.clear();
+            m_quietTimer.stop();
+            qInfo().noquote() << "Обновление: ожидание окна снято — в канале нет новой версии";
+        }
         return;
     }
 
