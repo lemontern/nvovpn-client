@@ -1428,8 +1428,19 @@ void NvoApiController::bumpConnectGeneration()
     emit connectGenerationChanged();
 }
 
+bool NvoApiController::takeStartupAutoConnect()
+{
+    if (m_startupAutoConnectSpent) {
+        return false;
+    }
+    m_startupAutoConnectSpent = true;
+    return true;
+}
+
 void NvoApiController::cancelConnectAttempt()
 {
+    // Человек сам остановил подключение: автоподключение в этом запуске приложения больше не действует.
+    m_startupAutoConnectSpent = true;
     m_inFailover = false;
     m_failoverQueue.clear();
     setBusy(false);   // ответ /connect, если он ещё в пути, будет отброшен и состояние «занято» сам не снимет

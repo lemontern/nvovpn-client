@@ -62,6 +62,11 @@ public:
     bool isAuthenticated() const;
     bool isBusy() const;
     bool connectPending() const;
+    // 29.12.2026: автоподключение при запуске — не больше одного раза за запуск приложения и никогда после того,
+    // как человек в этом запуске сам остановил подключение. true — автоподключать можно, и отметка поставлена.
+    // Память живёт только в процессе и в настройки не пишется. Раньше её держал главный экран, а он создаётся
+    // заново при каждом возврате на вкладку: человека подключало снова, даже после нажатого им «Отключить».
+    Q_INVOKABLE bool takeStartupAutoConnect();
     QString userName() const;
     QString userEmail() const;
     bool hasSubscription() const;
@@ -282,6 +287,7 @@ private:
     int m_selectedServerId = -1;
     bool m_busy = false;
     bool m_connectPending = false;               // запрос конфигурации в пути; не переживает «занято» (см. setBusy)
+    bool m_startupAutoConnectSpent = false;      // автоподключение этого запуска уже было либо человек отключился сам
     bool m_onboardingDone = false;
     QStringList m_favoriteCountries;
 

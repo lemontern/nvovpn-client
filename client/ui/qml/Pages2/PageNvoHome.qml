@@ -33,8 +33,9 @@ PageType {
     // Теперь нажатие в это время отменяет попытку.
     readonly property bool connectPending: NvoApi.connectPending
 
-    // §12.7: авто-подключение при запуске (один раз за сессию экрана), если включено в настройках.
-    property bool autoConnectTried: false
+    // §12.7: авто-подключение при запуске, если включено в настройках. 29.12.2026: одно на запуск приложения, и
+    // память об этом держит NvoApi (takeStartupAutoConnect), а не экран: экран создаётся заново при каждом возврате
+    // на вкладку, и со своей памятью подключал человека снова — даже после нажатого им «Отключить».
 
     // 04.10.2026 (тикет 344, Xiaomi TV Stick): у пульта Android TV нет «мыши» — щит, выбор страны и ссылки были
     // обычными MouseArea вне цепочки фокуса FocusController, отключить VPN с пульта было нельзя. Теперь они
@@ -162,12 +163,12 @@ PageType {
 
         // Серверы загрузились → если включён авто-коннект и есть подписка, подключаемся сами (§12.7).
         function onServersUpdated() {
-            if (!root.autoConnectTried
-                    && SettingsController.isAutoConnectEnabled()
+            // Отметку запуска спрашиваем последней: она тратится, только когда остальные условия сошлись.
+            if (SettingsController.isAutoConnectEnabled()
                     && NvoApi.hasSubscription
                     && !ConnectionController.isConnected
-                    && !ConnectionController.isConnectionInProgress) {
-                root.autoConnectTried = true
+                    && !ConnectionController.isConnectionInProgress
+                    && NvoApi.takeStartupAutoConnect()) {
                 NvoApi.connectToSelectedAuto()   // помечаем как авто-старт: его ошибку не показываем диалогом
             }
         }
