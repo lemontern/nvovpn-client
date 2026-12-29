@@ -36,7 +36,10 @@ enum class Action : IpcMessage {
     DISCONNECT,
     REQUEST_STATUS,
     NOTIFICATION_PERMISSION_GRANTED,
-    SET_SAVE_LOGS
+    SET_SAVE_LOGS,
+    // Окно проверило туннель своей пробой и ответа не получило: служба начинает перебор путей сразу, не дожидаясь
+    // своего сторожа живости. Новые команды добавляются в конец: номер команды — её место в перечне.
+    TUNNEL_DEAD
 }
 
 fun <T> T.packToMessage(): Message

@@ -656,6 +656,13 @@ bool NvoApiController::serviceSwitching() const
     return m_serviceSwitching;
 }
 
+// Служба Android перебирает кандидатов, чей путь не равен текущему (AmneziaVpnService.onTunnelDead). Если такие
+// есть, окно при мёртвом туннеле не снимает VPN само, а отдаёт перебор службе.
+bool NvoApiController::serviceHasOtherPaths() const
+{
+    return m_serviceHasOtherPaths;
+}
+
 void NvoApiController::noteProtoSwitching()
 {
     m_serviceSwitching = true;
@@ -787,10 +794,13 @@ void NvoApiController::publishServiceExtras(const QJsonObject &root, int serverI
 #endif
 
     QJsonArray candidates;
+    m_serviceHasOtherPaths = false;
     for (const auto &pair : raw) {
         const QString cfg = vlessUriToServiceConfig(pair.second, serverName);
         if (!cfg.isEmpty()) {
             candidates.append(QJsonObject { { QStringLiteral("path"), pair.first }, { QStringLiteral("config"), cfg } });
+            // То же условие, по которому кандидатов отбирает служба: путь не равен текущему.
+            m_serviceHasOtherPaths = m_serviceHasOtherPaths || pair.first != currentPath;
         }
     }
 

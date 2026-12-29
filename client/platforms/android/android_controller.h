@@ -31,6 +31,7 @@ public:
 
     ErrorCode start(const QJsonObject &vpnConfig);
     void stop();
+    void reportTunnelDead();   // 29.12.2026: проба окна не прошла — служба переходит к следующему пути
     void resetLastServer(int serverIndex);
     void saveFile(const QString &fileName, const QString &data);
     QString openFile(const QString &filter);

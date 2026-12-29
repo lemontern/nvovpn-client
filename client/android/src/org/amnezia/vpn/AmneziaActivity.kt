@@ -886,6 +886,16 @@ class AmneziaActivity : QtActivity() {
         }
     }
 
+    // Проба туннеля в окне не прошла: служба переходит к следующему пути (см. Action.TUNNEL_DEAD). Если связи со
+    // службой нет, команда пропадёт — тогда мёртвый путь найдёт её собственный сторож живости, только позже.
+    @Suppress("unused")
+    fun reportTunnelDead() {
+        Log.v(TAG, "Report dead tunnel")
+        mainScope.launch {
+            vpnServiceMessenger.send(Action.TUNNEL_DEAD)
+        }
+    }
+
     @Suppress("unused")
     fun resetLastServer(index: Int) {
         Log.v(TAG, "Reset server: $index")

@@ -599,6 +599,17 @@ void CoreController::handleDeadTunnel(bool tunnelDown)
         }
         return;
     }
+#if defined(Q_OS_ANDROID)
+    // 29.12.2026: на Android пути одного сервера перебирает служба, но о мёртвом пути сразу после подключения окно
+    // узнаёт раньше неё: её сторожу живости нужны две неудачные пробы подряд. Раньше окно в этом месте само снимало
+    // VPN (или просило другой сервер), и до запасных путей дело не доходило. Теперь оно сообщает службе, и та
+    // переходит к следующему пути тем же перебором, что после обрыва посреди сессии.
+    if (!tunnelDown && m_nvoApiController->serviceHasOtherPaths()) {
+        qInfo() << "CoreController: проба туннеля не прошла, перебор путей передан службе";
+        AndroidController::instance()->reportTunnelDead();
+        return;
+    }
+#endif
     // Прошлая карусель нод была давно — начинаем счёт заново (сети меняются).
     if (m_deadTunnelRetryAt.isValid()
             && m_deadTunnelRetryAt.secsTo(QDateTime::currentDateTime()) > kDeadTunnelForgetSec) {

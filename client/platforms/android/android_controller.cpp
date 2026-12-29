@@ -183,6 +183,11 @@ void AndroidController::stop()
     callActivityMethod("stop", "()V");
 }
 
+void AndroidController::reportTunnelDead()
+{
+    callActivityMethod("reportTunnelDead", "()V");
+}
+
 void AndroidController::resetLastServer(int serverIndex)
 {
     callActivityMethod("resetLastServer", "(I)V", serverIndex);

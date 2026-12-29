@@ -283,6 +283,20 @@ open class AmneziaVpnService : VpnService() {
                         disconnect("user disconnect")
                     }
 
+                    Action.TUNNEL_DEAD -> {
+                        // Окно сразу после подключения проверяет туннель своей пробой и узнаёт о мёртвом пути раньше
+                        // сторожа живости (тому нужны две неудачные пробы подряд). Раньше окно в таком случае само
+                        // снимало VPN, и до запасных путей дело не доходило. Теперь оно сообщает сюда, а перебор — тот
+                        // же, что после обрыва посреди сессии.
+                        if (isConnected && !switching && switchJob?.isActive != true) {
+                            Log.i(TAG, "liveness: the application reports a dead tunnel (path=$currentPath)")
+                            stopLivenessJob()
+                            onTunnelDead("probe_fail")
+                        } else {
+                            Log.d(TAG, "liveness: dead tunnel report ignored (state=${protocolState.value}, switching=$switching)")
+                        }
+                    }
+
                     Action.REQUEST_STATUS -> {
                         clientMessengers[msg.replyTo]?.let { clientMessenger ->
                             clientMessenger.send {

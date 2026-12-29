@@ -107,6 +107,7 @@ public slots:
     void noteProtoSwitching();                  // §5.7: служба начала перерейс — оркестратор молчит
     void noteProtoSwitched(const QString &path, int serverId); // §5.7: перерейс удался (vless-direct|vless-cdn)
     bool serviceSwitching() const;              // §5.7: идёт перерейс в службе
+    bool serviceHasOtherPaths() const;          // 29.12.2026: у службы Android есть другие пути этого сервера, кроме текущего
     bool preferCdn(int serverId) const;         // §5.7: липкая память «здесь работает только CDN» (14 дней)
     bool inStartupGrace() const;                // идёт ли окно тишины после запуска (ошибки коннекта гасим диалогом)
     void setSelectedServerId(int serverId);
@@ -283,6 +284,7 @@ private:
     QString m_lastProtocol = QStringLiteral("amneziawg");
     int m_awgWatchdogHintMs = 0;                 // 07.10.2026: сколько ждать AWG до маскировки (из ответа /connect)
     bool m_serviceSwitching = false;             // §5.7: служба переключает путь — состояния разрыва игнорируем
+    bool m_serviceHasOtherPaths = false;         // см. serviceHasOtherPaths()
     QString vlessUriToServiceConfig(const QString &uri, const QString &description) const; // vless:// → vpnConfig-JSON службы
     void publishServiceExtras(const QJsonObject &root, int serverId, const QString &actualProto, const QString &serverName);
     bool m_autoConnectPending = false;           // текущая попытка — авто-коннект при старте: её ошибку гасим (диалог не показываем)
