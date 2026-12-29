@@ -30,7 +30,13 @@ IpcServerProcess::~IpcServerProcess()
 void IpcServerProcess::start()
 {
     if (m_process->program().isEmpty()) {
+        // NvoVPN 29.12.2026: запускать нечего — программа не задана или служба её не выдаёт (см. permittedProcessPath
+        // в ipc.h). Раньше выполнение шло дальше: завершение процессов по имени получало пустое имя (на Linux это
+        // pkill с пустым шаблоном, а под него подходит любой процесс), и QProcess запускался без программы.
+        // Приложению сообщаем то же, что оно получало от QProcess и раньше: запуск не удался.
         qDebug() << "IpcServerProcess failed to start, program is empty";
+        emit errorOccurred(QProcess::FailedToStart);
+        return;
     }
 
     Utils::killProcessByName(m_process->program());
