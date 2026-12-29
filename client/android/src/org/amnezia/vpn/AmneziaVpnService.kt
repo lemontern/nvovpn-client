@@ -287,11 +287,12 @@ open class AmneziaVpnService : VpnService() {
                         // Окно сразу после подключения проверяет туннель своей пробой и узнаёт о мёртвом пути раньше
                         // сторожа живости (тому нужны две неудачные пробы подряд). Раньше окно в таком случае само
                         // снимало VPN, и до запасных путей дело не доходило. Теперь оно сообщает сюда, а перебор — тот
-                        // же, что после обрыва посреди сессии.
+                        // же, что после обрыва посреди сессии. Исход такого перебора приложение показывает человеку
+                        // само, поэтому при неудаче ему уходит PROTO_SWITCH_FAILED, а не общая ошибка.
                         if (isConnected && !switching && switchJob?.isActive != true) {
                             Log.i(TAG, "liveness: the application reports a dead tunnel (path=$currentPath)")
                             stopLivenessJob()
-                            onTunnelDead("probe_fail")
+                            onTunnelDead("probe_fail", byApplication = true)
                         } else {
                             Log.d(TAG, "liveness: dead tunnel report ignored (state=${protocolState.value}, switching=$switching)")
                         }
@@ -878,8 +879,9 @@ open class AmneziaVpnService : VpnService() {
         false
     }
 
+    // byApplication — о мёртвом туннеле сообщило приложение (Action.TUNNEL_DEAD), а не сторож живости.
     @MainThread
-    private fun onTunnelDead(reason: String) {
+    private fun onTunnelDead(reason: String, byApplication: Boolean = false) {
         val live = nvoLiveness ?: return
         // 01.10.2026 (аудит A-21): без подключения (connectedAtMs == 0) получался аптайм устройства → сервер отвечал 422.
         val aliveS = if (connectedAtMs > 0) ((SystemClock.elapsedRealtime() - connectedAtMs) / 1000).coerceIn(0L, 604_800L).toInt() else 0
@@ -892,15 +894,31 @@ open class AmneziaVpnService : VpnService() {
         val next = nvoCandidates.filter { it.path != currentPath }
         if (next.isEmpty() || switchCycles >= SWITCH_MAX_CYCLES) {
             Log.w(TAG, "liveness: no candidates to switch (cycles=$switchCycles)")
-            onError("Соединение потеряно, резервных каналов нет")
+            if (!byApplication) onError("Соединение потеряно, резервных каналов нет")
             // Туннель признан мёртвым, и сторож живости на этом закончил работу. Оставлять туннель поднятым
             // нельзя: в системе VPN значился включённым, данные не шли, окно показывало ошибку, а «Подключить» не
             // действовало — connectToVpn выходит при состоянии CONNECTED. Снимаем туннель, как после неудачи всех
             // запасных путей в switchTo.
             beginDisconnect()
+            // Приложению об исходе сообщаем, когда туннель снят: получив сообщение, оно может сразу просить другой
+            // сервер. Задача запускается после beginDisconnect(): mainScope исполняет её начало сразу, на месте,
+            // и ждать она должна уже новую задачу остановки.
+            if (byApplication) {
+                mainScope.launch {
+                    disconnectionJob?.join()
+                    notifySwitchFailed()
+                }
+            }
             return
         }
-        switchJob = mainScope.launch { switchTo(next, phase) }
+        switchJob = mainScope.launch { switchTo(next, phase, byApplication) }
+    }
+
+    // Перебор, начатый по сообщению приложения, кончился ничем. Зовётся после снятия туннеля.
+    @MainThread
+    private fun notifySwitchFailed() {
+        Log.i(TAG, "switch: no path came up, the clients are told")
+        clientMessengers.send { ServiceEvent.PROTO_SWITCH_FAILED.packToMessage() }
     }
 
     @MainThread
@@ -915,7 +933,7 @@ open class AmneziaVpnService : VpnService() {
     // Последовательный перерейс по кандидатам: рвём мёртвый туннель → поднимаем следующий → подтверждаем пробом.
     // Всё внутри ОДНОЙ службы/процесса (xray грузится в awg-процесс) — VpnService не пересоздаётся.
     @MainThread
-    private suspend fun switchTo(cands: List<NvoCandidate>, phase: String) {
+    private suspend fun switchTo(cands: List<NvoCandidate>, phase: String, byApplication: Boolean) {
         if (switching) return
         switching = true
         switchCycles++
@@ -993,7 +1011,13 @@ open class AmneziaVpnService : VpnService() {
                 put("phase", phase)
             })
             disconnectForSwitch()
-            onError("Соединение потеряно: ни один резервный канал не поднялся. Нажмите «Подключить».")
+            if (byApplication) {
+                // О мёртвом туннеле сообщило приложение: исход оно покажет человеку само (в «Авто» молча попросит
+                // другой сервер), общая ошибка поверх этого не нужна. Туннель к этому месту уже снят.
+                notifySwitchFailed()
+            } else {
+                onError("Соединение потеряно: ни один резервный канал не поднялся. Нажмите «Подключить».")
+            }
             // Туннель так и не снялся: stopVpn вернулся, а состояние DISCONNECTED не пришло — после прерванного
             // перебора либо после последней остановки, когда не поднялся ни один путь. Дальше — как при таком же
             // исходе обычного отключения: останавливаем службу. Иначе состояние остаётся DISCONNECTING, и ни

@@ -22,6 +22,7 @@ object QtAndroidController {
     external fun onStatisticsUpdate(rxBytes: Long, txBytes: Long)
     external fun onProtoSwitching()
     external fun onProtoSwitched(path: String, serverId: Int)
+    external fun onProtoSwitchFailed()
 
     external fun onFileOpened(uri: String)
 

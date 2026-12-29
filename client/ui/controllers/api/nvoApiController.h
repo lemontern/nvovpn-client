@@ -106,6 +106,7 @@ public slots:
     void noteTunnelState(bool up);              // 21.12.2026: поднят ли туннель — под ним базы API не опрашиваются
     void noteProtoSwitching();                  // §5.7: служба начала перерейс — оркестратор молчит
     void noteProtoSwitched(const QString &path, int serverId); // §5.7: перерейс удался (vless-direct|vless-cdn)
+    void noteProtoSwitchFailed();               // 29.12.2026: перебор в службе кончился ничем либо окно перестало его ждать
     bool serviceSwitching() const;              // §5.7: идёт перерейс в службе
     bool serviceHasOtherPaths() const;          // 29.12.2026: у службы Android есть другие пути этого сервера, кроме текущего
     bool preferCdn(int serverId) const;         // §5.7: липкая память «здесь работает только CDN» (14 дней)

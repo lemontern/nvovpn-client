@@ -26,7 +26,11 @@ enum class ServiceEvent : IpcMessage {
     ERROR,
     // §5.7: служба сама переключает путь (awg → VLESS direct → VLESS CDN) при обрыве.
     PROTO_SWITCHING,   // начали перерейс: C++ должен молчать (не считать разрыв обрывом и не запускать свой фолбек)
-    PROTO_SWITCHED     // перерейс удался: data PATH ("vless-direct"|"vless-cdn"), SERVER_ID
+    PROTO_SWITCHED,    // перерейс удался: data PATH ("vless-direct"|"vless-cdn"), SERVER_ID
+    // Перебор, начатый по сообщению приложения (Action.TUNNEL_DEAD), кончился ничем: не поднялся ни один путь, VPN
+    // снят. Уходит вместо ERROR: исход приложение показывает само (в «Авто» молча просит другой сервер). После
+    // перебора, начатого самой службой, по-прежнему уходит ERROR. Новые события добавляются в конец.
+    PROTO_SWITCH_FAILED
 }
 
 enum class Action : IpcMessage {

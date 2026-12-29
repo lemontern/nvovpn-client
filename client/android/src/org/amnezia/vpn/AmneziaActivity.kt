@@ -168,6 +168,11 @@ class AmneziaActivity : QtActivity() {
                         Log.i(TAG, "From VpnService: proto switched to $path (server $serverId)")
                         QtAndroidController.onProtoSwitched(path, serverId)
                     }
+
+                    ServiceEvent.PROTO_SWITCH_FAILED -> {
+                        Log.i(TAG, "From VpnService: no path came up")
+                        QtAndroidController.onProtoSwitchFailed()
+                    }
                 }
             }
         }

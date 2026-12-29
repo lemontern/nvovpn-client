@@ -263,6 +263,10 @@ private:
     // Туннель «подключён», а данные не идут: следующий путь, следующий сервер («Авто») либо честный статус.
     // tunnelDown — туннель уже снят (его снял сторож живости, чтобы проверить сеть): снимать и ждать маршрут не нужно.
     void handleDeadTunnel(bool tunnelDown);
+    // Вторая половина того же: пути этого сервера кончились (или их нет) — следующий сервер в «Авто» либо ошибка.
+    void continueDeadTunnelOnAnotherServer(bool tunnelDown);
+    // Android: окно отдало перебор путей службе и ждёт исхода (см. servicePathHandover.h).
+    class ServicePathHandover *m_servicePathHandover = nullptr;
     // 21.12.2026: движок сообщил об ошибке на пути VLESS. true — у сервера есть ещё пути, следующий уже поднимается,
     // ошибку человеку показывать рано; false — продолжать нечем, вызывающий сообщает об ошибке как раньше.
     bool continueAfterPathError(int errorCode);

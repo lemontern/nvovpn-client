@@ -11,6 +11,7 @@
 #include "core/controllers/selfhosted/installController.h"
 #include "core/controllers/selfhosted/importController.h"
 #include "core/controllers/coreSignalHandlers.h"
+#include "core/controllers/servicePathHandover.h"
 #include "core/utils/constants/protocolConstants.h"
 #include "logger.h"
 #include "secureQSettings.h"
@@ -369,6 +370,28 @@ void CoreController::initControllers()
     // исходе — то есть на рабочем AWG ведёт себя ровно как раньше.
     m_stealthWatchdog = new QTimer(this);
     m_stealthWatchdog->setSingleShot(true);
+    // 29.12.2026: исход перебора путей, отданного службе Android. Ни один путь не поднялся либо в «Авто» вышел срок —
+    // окно продолжает так же, как раньше поступало сразу: другой сервер в «Авто», ошибка при выбранной стране.
+    m_servicePathHandover = new ServicePathHandover(this);
+    connect(m_servicePathHandover, &ServicePathHandover::pathsExhausted, this, [this](bool tunnelDown) {
+        // Дальше туннель снова ведёт окно: снятие туннеля и новая попытка — не обрыв рабочего AmneziaWG и не
+        // перебор службы.
+        m_awgTunnelWasUp = false;
+        m_nvoApiController->noteProtoSwitchFailed();
+        if (!tunnelDown) {
+            continueDeadTunnelOnAnotherServer(false);   // сама снимет туннель и выждет возврат маршрута
+            return;
+        }
+        // Туннель только что сняла служба. Выжидаем возврат маршрута так же, как после снятия туннеля самим окном:
+        // запрос за другим сервером идёт обычной сетью. Проверка поколения — как там же: за паузу человек мог
+        // подключиться сам, отключиться или выйти из аккаунта.
+        const int gen = m_nvoApiController->connectGeneration();
+        QTimer::singleShot(kStealthRouteRestoreMs, this, [this, gen]() {
+            if (gen == m_nvoApiController->connectGeneration()) {
+                continueDeadTunnelOnAnotherServer(true);
+            }
+        });
+    });
 #if defined(Q_OS_IOS)
     // 16.09.2026 (тикет TKT-1789577343788): расширение iOS поднимается 5–8 с, а при первом подключении ещё и ждёт
     // системный диалог «Добавить VPN». 3 с рвали уже встающий туннель (рукопожатие было, трафик шёл) и уводили на
@@ -415,6 +438,10 @@ void CoreController::initControllers()
             // доходит — на это время стоит m_stealthFallbackPending. «Переподключение» после смены сети или сна
             // тоже не доходит: оно идёт как подключение в процессе.
             m_sessionSentinel->disarm();
+            // Android: туннель пропал, а служба пути не перебирает (иначе мы вышли бы выше) — значит, сообщение
+            // окна о мёртвом туннеле она не приняла: туннель в тот же миг снят по другой причине. Ждать исхода
+            // перебора нечего; без этого срок «Авто» через 30 секунд поднял бы VPN у человека, который отключён.
+            m_servicePathHandover->cancel();
         }
         if (m_connectionUiController->isConnected()) {
             stopAwgWatch();
@@ -461,6 +488,9 @@ void CoreController::initControllers()
             if (m_connectionUiController->isConnected() && !m_nvoApiController->serviceSwitching()) {
                 m_nvoApiController->flushConnectionEvents();
                 m_recoveryChain = false;   // данные идут: восстановление, если оно шло, закончено
+                // Android: окно сообщило службе о мёртвом туннеле, а данные пошли (служба сама переподключилась
+                // после смены сети и сообщение пропустила) — ждать исхода перебора незачем, срок «Авто» снимается.
+                m_servicePathHandover->cancel();
                 rearmSessionSentinel();    // 12.12.2026: дальше за живостью посреди сессии следит сторож
             }
         }
@@ -494,6 +524,7 @@ void CoreController::initControllers()
         m_stealthFallbackPending = false;
         m_recoveryChain = false;
         m_awgTunnelWasUp = false;   // прежний туннель к новой попытке не относится; обрывом его снятие считать нельзя
+        m_servicePathHandover->cancel();   // исход перебора в службе окну больше не нужен
         m_pathErrorClock.invalidate();
         m_sessionSentinel->disarm();
 #ifdef AMNEZIA_DESKTOP
@@ -606,10 +637,17 @@ void CoreController::handleDeadTunnel(bool tunnelDown)
     // переходит к следующему пути тем же перебором, что после обрыва посреди сессии.
     if (!tunnelDown && m_nvoApiController->serviceHasOtherPaths()) {
         qInfo() << "CoreController: проба туннеля не прошла, перебор путей передан службе";
+        // В «Авто» у перебора есть срок: при мёртвом сервере незачем ждать все его пути, когда можно взять другой.
+        m_servicePathHandover->begin(m_nvoApiController->selectedServerId() < 0);
         AndroidController::instance()->reportTunnelDead();
         return;
     }
 #endif
+    continueDeadTunnelOnAnotherServer(tunnelDown);
+}
+
+void CoreController::continueDeadTunnelOnAnotherServer(bool tunnelDown)
+{
     // Прошлая карусель нод была давно — начинаем счёт заново (сети меняются).
     if (m_deadTunnelRetryAt.isValid()
             && m_deadTunnelRetryAt.secsTo(QDateTime::currentDateTime()) > kDeadTunnelForgetSec) {
@@ -1068,7 +1106,14 @@ void CoreController::initAndroidController()
                 m_awgTunnelWasUp = false;
                 m_nvoApiController->noteProtoSwitched(path, serverId);
                 m_nvoApiController->clearAutoConnectFlag();
+                m_servicePathHandover->switched();
             });
+    // 29.12.2026: перебор, начатый по сообщению окна (handleDeadTunnel), кончился ничем, туннель снят. Общей ошибки
+    // служба в этом случае не шлёт: что показать человеку, решает окно (ServicePathHandover::pathsExhausted).
+    connect(AndroidController::instance(), &AndroidController::protoSwitchFailed, this, [this]() {
+        m_nvoApiController->noteProtoSwitchFailed();
+        m_servicePathHandover->switchFailed();
+    });
     // 28.12.2026: сторож рукопожатия AmneziaWG взводит только «подключается» от службы — то есть момент, когда она
     // получила конфиг и начала поднимать туннель. Ничто другое его не взводит. «Отключено» или «ошибка», пришедшие
     // раньше, на VLESS не ведут (ветка явного сбоя требует идущего срока) и отметку не снимают: если служба после

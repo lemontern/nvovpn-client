@@ -104,6 +104,7 @@ bool AndroidController::initialize()
         {"onStatisticsUpdate", "(JJ)V", reinterpret_cast<void *>(onStatisticsUpdate)},
         {"onProtoSwitching", "()V", reinterpret_cast<void *>(onProtoSwitching)},
         {"onProtoSwitched", "(Ljava/lang/String;I)V", reinterpret_cast<void *>(onProtoSwitched)},
+        {"onProtoSwitchFailed", "()V", reinterpret_cast<void *>(onProtoSwitchFailed)},
         {"onFileOpened", "(Ljava/lang/String;)V", reinterpret_cast<void *>(onFileOpened)},
         {"onConfigImported", "(Ljava/lang/String;)V", reinterpret_cast<void *>(onConfigImported)},
         {"onDeepLink", "(Ljava/lang/String;)V", reinterpret_cast<void *>(onDeepLink)},
@@ -560,6 +561,15 @@ void AndroidController::onProtoSwitching(JNIEnv *env, jobject thiz)
     Q_UNUSED(thiz);
 
     emit AndroidController::instance()->protoSwitching();
+}
+
+// static
+void AndroidController::onProtoSwitchFailed(JNIEnv *env, jobject thiz)
+{
+    Q_UNUSED(env);
+    Q_UNUSED(thiz);
+
+    emit AndroidController::instance()->protoSwitchFailed();
 }
 
 // static

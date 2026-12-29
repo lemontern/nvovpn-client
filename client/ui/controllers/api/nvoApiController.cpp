@@ -683,6 +683,14 @@ void NvoApiController::noteProtoSwitched(const QString &path, int serverId)
     qInfo() << "NvoApiController: служба переключила путь на" << path << "сервер" << serverId;
 }
 
+// Перебор путей, начатый по сообщению окна, кончился ничем, либо окно перестало его ждать (вышел срок в «Авто»).
+// Признак перебора снимается: дальше смены состояния туннеля снова относятся к окну. После неудачного перебора,
+// начатого самой службой, признак по-прежнему остаётся до следующего ответа сервера.
+void NvoApiController::noteProtoSwitchFailed()
+{
+    m_serviceSwitching = false;
+}
+
 bool NvoApiController::awgRecentlyFailed(int serverId) const
 {
     if (serverId < 0) {
