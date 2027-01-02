@@ -81,6 +81,14 @@ const val MSG_ERROR = "ERROR"
 const val MSG_SAVE_LOGS = "SAVE_LOGS"
 const val MSG_CLIENT_NAME = "CLIENT_NAME"
 const val MSG_SEND_STATE = "SEND_STATE"
+const val MSG_DISCONNECT_REASON = "DISCONNECT_REASON"
+// Причины, которые окно называет перед тем, как само снять туннель (Action.DISCONNECT_REASON). Числа те же, что в
+// AndroidController (kDisconnectTimeout, kDisconnectDeadTunnel).
+const val DISCONNECT_REASON_TIMEOUT = 1
+const val DISCONNECT_REASON_DEAD_TUNNEL = 2
+// Названная причина относится к отключению, которое приходит сразу за ней. Если оно не пришло, причина устаревает
+// и к следующему отключению, уже от человека, не приписывается.
+private const val DISCONNECT_REASON_VALID_MS = 5000L
 
 const val AFTER_PERMISSION_CHECK = "AFTER_PERMISSION_CHECK"
 private const val PREFS_CONFIG_KEY = "LAST_CONF"
@@ -182,6 +190,12 @@ open class AmneziaVpnService : VpnService() {
     // Туннель не удалось снять, и служба останавливается (ветка срока в beginDisconnect, прерванный перебор путей):
     // её процесс завершится через STOP_SERVICE_TIMEOUT. Новых подключений такая служба не начинает (connectToVpn).
     private var stoppingAfterFailedStop = false
+    // Причина, которую окно назвало перед отключением, и когда (см. Action.DISCONNECT_REASON).
+    private var windowDisconnectReason: String? = null
+    private var windowDisconnectReasonAtMs = 0L
+    // Кто снял туннель в последний раз: "user" — человек (окно, плитка, уведомление), "timeout" или "dead_tunnel" —
+    // окно само, по названной причине. null — отключения по просьбе ещё не было.
+    private var lastDisconnectCause: String? = null
     private var switchCycles = 0
     private var currentPath: String? = null
     private var connectStartedMs = 0L
@@ -292,7 +306,18 @@ open class AmneziaVpnService : VpnService() {
                     }
 
                     Action.DISCONNECT -> {
+                        noteDisconnectCause()
                         disconnect("user disconnect")
+                    }
+
+                    Action.DISCONNECT_REASON -> {
+                        windowDisconnectReason = when (msg.data.getInt(MSG_DISCONNECT_REASON, 0)) {
+                            DISCONNECT_REASON_TIMEOUT -> "timeout"
+                            DISCONNECT_REASON_DEAD_TUNNEL -> "dead_tunnel"
+                            else -> null
+                        }
+                        windowDisconnectReasonAtMs = SystemClock.elapsedRealtime()
+                        Log.d(TAG, "The application names the reason of the coming disconnect: $windowDisconnectReason")
                     }
 
                     Action.TUNNEL_DEAD -> {
@@ -457,7 +482,7 @@ open class AmneziaVpnService : VpnService() {
                 Log.v(TAG, "Broadcast request received: $action")
                 when (action) {
                     ACTION_CONNECT -> connect()
-                    ACTION_DISCONNECT -> disconnect("disconnect broadcast")
+                    ACTION_DISCONNECT -> { noteDisconnectCause(); disconnect("disconnect broadcast") }
                     else -> Log.w(TAG, "Unknown action received: $action")
                 }
             }
@@ -1282,6 +1307,20 @@ open class AmneziaVpnService : VpnService() {
                 protocol.startVpn(config, Builder(), ::protect)
             }
         }
+    }
+
+    // Запоминает, кто просит снять туннель: окно по причине, названной только что, либо человек. Окно присылает
+    // отключение дважды — сообщением и широковещательным запросом (второй на случай, когда связь со службой
+    // потеряна), а причину забирает первое из них; чтобы второе не записало «человек» поверх, запрос, пришедший
+    // при уже начатом или законченном отключении, ничего не меняет.
+    @MainThread
+    private fun noteDisconnectCause() {
+        val fresh = SystemClock.elapsedRealtime() - windowDisconnectReasonAtMs <= DISCONNECT_REASON_VALID_MS
+        val named = if (fresh) windowDisconnectReason else null
+        windowDisconnectReason = null
+        if (isUnknown || isDisconnected || protocolState.value == DISCONNECTING) return
+        lastDisconnectCause = named ?: "user"
+        Log.i(TAG, "Disconnect is requested, cause: $lastDisconnectCause")
     }
 
     // Отключение по внешней причине: сообщение приложения, широковещательный запрос (кнопка уведомления), отзыв

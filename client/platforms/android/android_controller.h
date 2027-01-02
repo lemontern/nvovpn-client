@@ -32,6 +32,11 @@ public:
     ErrorCode start(const QJsonObject &vpnConfig);
     void stop();
     void reportTunnelDead();   // 29.12.2026: проба окна не прошла — служба переходит к следующему пути
+    // 02.01.2027: окно снимает туннель само и перед этим называет службе причину; без неё служба считает, что
+    // отключить попросил человек. Числа те же, что в службе (DISCONNECT_REASON_TIMEOUT, DISCONNECT_REASON_DEAD_TUNNEL).
+    static constexpr int kDisconnectTimeout = 1;      // срок ожидания подключения вышел
+    static constexpr int kDisconnectDeadTunnel = 2;   // «подключено», но проба окна сквозь туннель не прошла
+    void noteDisconnectReason(int reason);
     void resetLastServer(int serverIndex);
     void saveFile(const QString &fileName, const QString &data);
     QString openFile(const QString &filter);

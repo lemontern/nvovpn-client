@@ -189,6 +189,11 @@ void AndroidController::reportTunnelDead()
     callActivityMethod("reportTunnelDead", "()V");
 }
 
+void AndroidController::noteDisconnectReason(int reason)
+{
+    callActivityMethod("noteDisconnectReason", "(I)V", reason);
+}
+
 void AndroidController::resetLastServer(int serverIndex)
 {
     callActivityMethod("resetLastServer", "(I)V", serverIndex);

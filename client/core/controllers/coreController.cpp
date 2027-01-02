@@ -644,7 +644,7 @@ void CoreController::handleDeadTunnel(bool tunnelDown)
     m_nvoApiController->reportTunnelDead(QStringLiteral("probe_fail"));   // «Подключено», но проба сквозь туннель не прошла
     if (!tunnelDown && m_awgTunnelWasUp && m_nvoApiController->stealthMode() == 1) {
         // awg «подключён», но трафик не идёт → рвём awg и уходим на VLESS (teardown-first, как обычный фолбек).
-        startStealthFallback();
+        startStealthFallback(true);
         return;
     }
     if (m_nvoApiController->hasNextPath()) {
@@ -691,6 +691,9 @@ void CoreController::continueDeadTunnelOnAnotherServer(bool tunnelDown)
         if (tunnelDown) {
             m_nvoApiController->connectAfterDeadTunnel();
         } else {
+#if defined(Q_OS_ANDROID)
+            AndroidController::instance()->noteDisconnectReason(AndroidController::kDisconnectDeadTunnel);
+#endif
             m_connectionUiController->closeConnection();
             const int gen = m_nvoApiController->connectGeneration();
             QTimer::singleShot(kStealthRouteRestoreMs, this, [this, gen]() {
@@ -704,6 +707,9 @@ void CoreController::continueDeadTunnelOnAnotherServer(bool tunnelDown)
         // Явно выбранная страна либо ноды кончились — честный статус вместо ложного «Подключено».
         m_recoveryChain = false;
         if (!tunnelDown) {
+#if defined(Q_OS_ANDROID)
+            AndroidController::instance()->noteDisconnectReason(AndroidController::kDisconnectDeadTunnel);
+#endif
             m_connectionUiController->closeConnection();
         }
         m_nvoApiController->reportConnectFail(QStringLiteral("dead_tunnel"));
@@ -1062,7 +1068,7 @@ void CoreController::stopAwgWatch()
     m_awgWatchAwaitsService = false;
 }
 
-void CoreController::startStealthFallback()
+void CoreController::startStealthFallback(bool afterProbe)
 {
     if (m_stealthFallbackPending) {
         return;
@@ -1070,6 +1076,13 @@ void CoreController::startStealthFallback()
     stopAwgWatch();
     m_stealthFallbackPending = true;
 
+#if defined(Q_OS_ANDROID)
+    // Туннель снимает окно, а не человек: служба узнаёт причину раньше самой команды.
+    AndroidController::instance()->noteDisconnectReason(afterProbe ? AndroidController::kDisconnectDeadTunnel
+                                                                   : AndroidController::kDisconnectTimeout);
+#else
+    Q_UNUSED(afterProbe)
+#endif
     m_connectionUiController->closeConnection();
 
     const int gen = m_nvoApiController->connectGeneration();

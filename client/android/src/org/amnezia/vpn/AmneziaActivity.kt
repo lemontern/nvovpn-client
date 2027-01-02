@@ -901,6 +901,21 @@ class AmneziaActivity : QtActivity() {
         }
     }
 
+    // Окно снимает туннель само и называет причину (см. Action.DISCONNECT_REASON). Вызывается перед stop(): обе
+    // команды уходят службе по очереди, причина приходит первой. Если связи со службой нет, причина пропадёт, и
+    // служба сочтёт отключение просьбой человека.
+    @Suppress("unused")
+    fun noteDisconnectReason(reason: Int) {
+        Log.v(TAG, "Note the disconnect reason: $reason")
+        mainScope.launch {
+            vpnServiceMessenger.send {
+                Action.DISCONNECT_REASON.packToMessage {
+                    putInt(MSG_DISCONNECT_REASON, reason)
+                }
+            }
+        }
+    }
+
     @Suppress("unused")
     fun resetLastServer(index: Int) {
         Log.v(TAG, "Reset server: $index")
