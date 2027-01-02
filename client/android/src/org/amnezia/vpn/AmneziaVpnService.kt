@@ -208,6 +208,12 @@ open class AmneziaVpnService : VpnService() {
     private var attemptSettled = true
     // Попытка остановилась на системном окне разрешения VPN и ждёт ответа человека (см. connectToVpn).
     private var awaitingPermission = false
+    // Конфиг, с которым пришла текущая попытка: к нему служба возвращается после перебора по сроку (см.
+    // onConnectDeadline). deadlineSweepUsed — перебор по сроку в этой попытке уже был: он один на попытку, и срок
+    // после него не взводится. deadlineSweep — такой перебор идёт сейчас.
+    private var attemptConfig: String? = null
+    private var deadlineSweepUsed = false
+    private var deadlineSweep = false
     private var switchCycles = 0
     private var currentPath: String? = null
     private var connectStartedMs = 0L
@@ -286,7 +292,10 @@ open class AmneziaVpnService : VpnService() {
                         // после. Если значение сменилось, а сборщик его ещё не разослал, клиент получит его дважды —
                         // повтор одинакового состояния он отбрасывает сам.
                         if (msg.data.getBoolean(MSG_SEND_STATE, false)) {
-                            val state = protocolState.value
+                            // Идёт перебор по сроку, начатый без окна: между путями туннель снят, но для человека
+                            // это одно подключение — клиент видит «подключается» и узнаёт про перебор так же, как
+                            // узнал бы клиент, зарегистрированный с начала.
+                            val state = if (deadlineSweep) CONNECTING else protocolState.value
                             // Снимок не говорит того, чего не скажет рассылка. Пока стоит отложенное подключение,
                             // служба снимает прежний туннель, чтобы сразу начать новый, и «отключено» клиентам не
                             // объявляет (см. обработчик состояний): клиент дождётся «подключается» рассылкой.
@@ -303,6 +312,11 @@ open class AmneziaVpnService : VpnService() {
                                 }
                                 Log.d(TAG, "Send current state to '$clientName': $state")
                                 messenger.send { ServiceEvent.STATUS_CHANGED.packToMessage { putStatus(state) } }
+                                if (deadlineSweep) {
+                                    messenger.send {
+                                        ServiceEvent.PROTO_SWITCHING.packToMessage { putString(MSG_PATH, currentPath ?: "") }
+                                    }
+                                }
                             }
                         }
                         if (clientName == ACTIVITY_MESSENGER_NAME && isConnected) launchSendingStatistics()
@@ -317,6 +331,10 @@ open class AmneziaVpnService : VpnService() {
 
                     Action.CONNECT -> {
                         cancelSwitch("user connect")
+                        // Служба подключалась сама, без окна, и перебор по сроку уже был: она перебирает пути либо
+                        // ждёт на первом. Запрос клиента важнее: туннель снимается, подключение начнётся сразу
+                        // после остановки. Без этого запрос при «подключается» был бы пропущен (см. connectToVpn).
+                        if (deadlineSweepUsed && protocolState.value == CONNECTING) beginDisconnect()
                         connect(msg.data.getString(MSG_VPN_CONFIG))
                     }
 
@@ -998,16 +1016,20 @@ open class AmneziaVpnService : VpnService() {
         switchJob?.cancel()
         switchJob = null
         switching = false
+        deadlineSweep = false
         stopLivenessJob()
     }
 
     // Последовательный перерейс по кандидатам: рвём мёртвый туннель → поднимаем следующий → подтверждаем пробом.
     // Всё внутри ОДНОЙ службы/процесса (xray грузится в awg-процесс) — VpnService не пересоздаётся.
+    // afterDeadline — перебор начат по сроку службы, без окна (см. onConnectDeadline). Он не идёт в счёт предела
+    // SWITCH_MAX_CYCLES: предел отведён обрывам посреди сессии. Если ни один путь не поднялся, а окна так и нет,
+    // служба не останавливается, а возвращается на первый путь попытки и ждёт на нём.
     @MainThread
-    private suspend fun switchTo(cands: List<NvoCandidate>, phase: String, byApplication: Boolean) {
+    private suspend fun switchTo(cands: List<NvoCandidate>, phase: String, byApplication: Boolean, afterDeadline: Boolean = false) {
         if (switching) return
         switching = true
-        switchCycles++
+        if (!afterDeadline) switchCycles++
         stopLivenessJob()
         clientMessengers.send { ServiceEvent.PROTO_SWITCHING.packToMessage { putString(MSG_PATH, currentPath ?: "") } }
         val live = nvoLiveness
@@ -1082,6 +1104,22 @@ open class AmneziaVpnService : VpnService() {
                 put("phase", phase)
             })
             disconnectForSwitch()
+            val first = attemptConfig
+            if (afterDeadline && first != null && isDisconnected && !isActivityConnected) {
+                // Исходный конфиг попытки, а не последний запасной путь: он же снова ложится в LAST_CONF, и после
+                // перезагрузки служба начнёт с него. Это не новая попытка: итог у неё уже есть, срок не взводится.
+                // События перебора остаются в очереди и уйдут, когда туннель поднимется либо будет снят.
+                // За время последней остановки пришёл запрос на подключение (он отложен, см. connectToVpn): он важнее
+                // возврата, и connect() ниже стёр бы его. Как и в цикле, перебор уступает; запрос запустит обработчик
+                // состояний. События перебора остаются в очереди.
+                if (pendingConnectConfig != null) {
+                    Log.i(TAG, "switch: a connect request is waiting, no return to the first path")
+                    return
+                }
+                Log.i(TAG, "switch: no path came up and there is no window, back to the first path to wait")
+                connect(first)
+                return
+            }
             if (byApplication) {
                 // О мёртвом туннеле сообщило приложение: исход оно покажет человеку само (в «Авто» молча попросит
                 // другой сервер), общая ошибка поверх этого не нужна. Туннель к этому месту уже снят.
@@ -1106,6 +1144,7 @@ open class AmneziaVpnService : VpnService() {
             // досиживал отмену (проба через туннель не прерывается), мог начаться следующий.
             if (coroutineContext[Job]?.isCancelled != true) {
                 switching = false
+                deadlineSweep = false
                 switchJob = null
             }
         }
@@ -1358,6 +1397,8 @@ open class AmneziaVpnService : VpnService() {
             // У новой попытки итога ещё нет.
             synchronized(telemetryQueue) { attemptSettled = false }
             awaitingPermission = false
+            attemptConfig = vpnConfig
+            deadlineSweepUsed = false
         }
         connectStartedMs = SystemClock.elapsedRealtime()
 
@@ -1379,8 +1420,10 @@ open class AmneziaVpnService : VpnService() {
 
         connectingDeclared = true
         protocolState.value = CONNECTING
-        // У запасного пути при переборе срок свой (SWITCH_CONNECT_TIMEOUT_MS): этот срок перебор не трогает.
-        armConnectDeadline()
+        // У запасного пути при переборе срок свой (SWITCH_CONNECT_TIMEOUT_MS): этот срок перебор не трогает. После
+        // перебора по сроку срок не взводится — ни для запасных путей, ни при возврате на первый путь: иначе
+        // получился бы круг «срок, перебор, возврат».
+        if (!deadlineSweepUsed) armConnectDeadline()
 
         // Что ждать и что запускать, фиксируем здесь, в главном потоке: поля к моменту исполнения могут измениться.
         val stopJob = disconnectionJob
@@ -1453,11 +1496,41 @@ open class AmneziaVpnService : VpnService() {
                 withNetworkMs = if (networkBefore && networkNow) withNetworkMs + CONNECT_DEADLINE_TICK_MS else 0L
                 networkBefore = networkNow
             }
+            onConnectDeadline()
+        }
+    }
+
+    // Срок вышел. Окно приложения есть — попытка кончается: итог timeout, ошибка клиентам, туннель снят; что делать
+    // дальше, решают окно и человек. Окна нет (службу запустила система либо плитка) — останавливаться нельзя:
+    // человек ждёт, что VPN поднимется сам. Есть другие пути — служба пробует их тем же перебором, что после обрыва:
+    // tunnel_dead с причиной connect_timeout, дальше события перебора. Других путей нет — служба ждёт дальше, как
+    // ждала всегда: сеть может быть без интернета (гостевой Wi-Fi до входа на его странице), и туннель поднимется,
+    // когда интернет появится. Итог в этом случае не ставится.
+    @MainThread
+    private fun onConnectDeadline() {
+        if (isActivityConnected) {
             Log.w(TAG, "The tunnel did not come up in $CONNECT_DEADLINE_MS ms with the network present, the attempt is stopped")
             failAttempt("timeout")
             onError("Connection timeout")
             beginDisconnect()
+            return
         }
+        val live = nvoLiveness
+        val next = nvoCandidates.filter { it.path != currentPath }
+        if (live == null || next.isEmpty()) {
+            Log.w(TAG, "The tunnel did not come up in $CONNECT_DEADLINE_MS ms; no window and no other paths, the service keeps waiting")
+            return
+        }
+        Log.w(TAG, "The tunnel did not come up in $CONNECT_DEADLINE_MS ms and there is no window: trying the other paths")
+        deadlineSweepUsed = true
+        deadlineSweep = true
+        settleAttempt()   // итог попытки со стороны службы, как при tunnel_dead
+        queueTelemetry(event("tunnel_dead") {
+            // alive_s — ноль явно: туннель не поднимался, а connectedAtMs мог остаться от прошлого подключения.
+            put("proto", currentPath); put("server_id", live.serverId); put("alive_s", 0); put("reason", "connect_timeout")
+            put("phase", "connect")
+        })
+        switchJob = mainScope.launch { switchTo(next, "connect", byApplication = false, afterDeadline = true) }
     }
 
     // Одна задача остановки туннеля на оба случая — отключение и перебор путей (disconnectForSwitch()).
