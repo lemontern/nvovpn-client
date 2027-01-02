@@ -75,6 +75,8 @@ private const val TAG = "AmneziaVpnService"
 
 const val ACTION_DISCONNECT = "org.amnezia.vpn.action.disconnect"
 const val ACTION_CONNECT = "org.amnezia.vpn.action.connect"
+// Человек отказал в системном окне разрешения VPN (его показывает VpnRequestActivity по просьбе службы).
+const val ACTION_VPN_PERMISSION_DENIED = "org.amnezia.vpn.action.vpnPermissionDenied"
 
 const val MSG_VPN_CONFIG = "VPN_CONFIG"
 const val MSG_ERROR = "ERROR"
@@ -204,6 +206,8 @@ open class AmneziaVpnService : VpnService() {
     // итог уже есть, второго не будет; пока ни одной попытки не было, сообщать тоже не о чем. Поле — под замком
     // telemetryQueue: итог ставят и главный поток, и потоки ввода-вывода.
     private var attemptSettled = true
+    // Попытка остановилась на системном окне разрешения VPN и ждёт ответа человека (см. connectToVpn).
+    private var awaitingPermission = false
     private var switchCycles = 0
     private var currentPath: String? = null
     private var connectStartedMs = 0L
@@ -492,13 +496,14 @@ open class AmneziaVpnService : VpnService() {
     private fun registerBroadcastReceivers() {
         Log.d(TAG, "Register broadcast receivers")
         controlReceiver = registerBroadcastReceiver(
-            arrayOf(ACTION_CONNECT, ACTION_DISCONNECT), ContextCompat.RECEIVER_NOT_EXPORTED
+            arrayOf(ACTION_CONNECT, ACTION_DISCONNECT, ACTION_VPN_PERMISSION_DENIED), ContextCompat.RECEIVER_NOT_EXPORTED
         ) {
             it?.action?.let { action ->
                 Log.v(TAG, "Broadcast request received: $action")
                 when (action) {
                     ACTION_CONNECT -> connect()
                     ACTION_DISCONNECT -> { noteDisconnectCause(); disconnect("disconnect broadcast") }
+                    ACTION_VPN_PERMISSION_DENIED -> onVpnPermissionDenied()
                     else -> Log.w(TAG, "Unknown action received: $action")
                 }
             }
@@ -1169,6 +1174,19 @@ open class AmneziaVpnService : VpnService() {
         })
     }
 
+    // Человек отказал в системном окне разрешения VPN: попытка, которая ждала ответа, получает итог no_permission.
+    // Туннель не запускался и снимать нечего, поэтому очередь отправляется сразу, обычной сетью. Отказ, которого
+    // никто не ждал (попытки не было либо она уже пошла дальше), ничего не даёт. Если служба к этому мигу
+    // остановилась — её запускали без окна приложения, — сообщение до неё не дойдёт, и итога не будет.
+    @MainThread
+    private fun onVpnPermissionDenied() {
+        if (!awaitingPermission) return
+        awaitingPermission = false
+        synchronized(telemetryQueue) { attemptSettled = false }   // попытка ждала ответа, и вот он
+        failAttempt("no_permission")
+        flushTelemetry(afterDisconnect = true)
+    }
+
     // Короткий код сбоя запуска для сервера: без текста ошибки и адресов.
     private fun engineErrorCode(e: Throwable): String = when {
         e is BadConfigException || e is JSONException -> "config"
@@ -1339,6 +1357,7 @@ open class AmneziaVpnService : VpnService() {
             dropUnprovenTunnelUp()
             // У новой попытки итога ещё нет.
             synchronized(telemetryQueue) { attemptSettled = false }
+            awaitingPermission = false
         }
         connectStartedMs = SystemClock.elapsedRealtime()
 
@@ -1350,8 +1369,10 @@ open class AmneziaVpnService : VpnService() {
         if (!checkPermission()) {
             // Туннель не запускался: попытка ждёт ответа человека в системном окне разрешения. «Отключено» ниже —
             // не сорвавшийся запуск, и итогом попытки его считать нельзя (иначе каждая новая установка давала бы
-            // ложную неудачу). После «Разрешить» подключение придёт заново, новой попыткой.
+            // ложную неудачу). После «Разрешить» подключение придёт заново, новой попыткой; при отказе итог
+            // поставит onVpnPermissionDenied().
             settleAttempt()
+            awaitingPermission = true
             protocolState.value = DISCONNECTED
             return
         }

@@ -68,6 +68,9 @@ class VpnRequestActivity : ComponentActivity() {
 
             else -> {
                 Log.w(TAG, "Vpn permission denied, resultCode: $resultCode")
+                // Служба, которая просила разрешение, узнаёт об отказе: для сервера это итог попытки подключения.
+                // Служба живёт в другом процессе, поэтому запрос широковещательный, только внутри приложения.
+                sendBroadcast(Intent(ACTION_VPN_PERMISSION_DENIED).setPackage(packageName))
                 showOnVpnPermissionRejectDialog()
             }
         }
