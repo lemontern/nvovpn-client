@@ -141,6 +141,10 @@ private data class NvoLiveness(
 private const val STATISTICS_SENDING_TIMEOUT = 1000L
 private const val TRAFFIC_STATS_UPDATE_TIMEOUT = 1000L
 private const val DISCONNECT_TIMEOUT = 5000L
+// Срок службы на подключение: от «подключается» до «подключено». Больше наибольшего срока, который ведёт окно
+// (подсказка сервера для AmneziaWG — до 30 с), чтобы окно, когда оно есть, всегда успевало первым.
+private const val CONNECT_DEADLINE_MS = 35000L
+private const val CONNECT_DEADLINE_TICK_MS = 1000L
 private const val STOP_SERVICE_TIMEOUT = 5000L
 
 @SuppressLint("Registered")
@@ -181,6 +185,7 @@ open class AmneziaVpnService : VpnService() {
     private var reconnectingAfterNetworkChange = false   // 01.10.2026: RECONNECTING по смене сети — не считать за новое подключение
     private var livenessJob: Job? = null
     private var switchJob: Job? = null
+    private var connectDeadlineJob: Job? = null
     private var switching = false
     // Подключение, пришедшее во время остановки туннеля: ждёт её конца (connectToVpn, обработчик состояний).
     private var pendingConnectConfig: String? = null
@@ -458,6 +463,8 @@ open class AmneziaVpnService : VpnService() {
         // Отписка от событий сети — здесь, а не только в обработчике состояний: главный поток ниже занят до конца
         // отключения, и обработчик добирается до своей отписки уже после уничтожения службы, если добирается вовсе.
         networkState.unbindNetworkListener()
+        // Службу уничтожает система: это не итог попытки, и неудачей подключения его не записываем.
+        settleAttempt()
         runBlocking {
             disconnect("service destroyed")
             disconnectionJob?.join()
@@ -582,6 +589,10 @@ open class AmneziaVpnService : VpnService() {
 
                     DISCONNECTED -> {
                         cleanUpAfterTunnel()
+                        // Туннель снялся, а итога у попытки нет: его не просили отключить, запуск не кончился
+                        // исключением, срок не вышел. Так кончается AmneziaWG, когда его ядро остановилось до
+                        // первого рукопожатия: состояние меняется без ошибки. Между путями перебора итог уже есть.
+                        failAttempt("engine_error:other")
                         // Между путями перебора туннель тоже снимается — это не конец, очередь событий подождёт.
                         if (!switching) flushTelemetry(afterDisconnect = true)
                         if (!isServiceBound && !switching) stopService()
@@ -1148,9 +1159,13 @@ open class AmneziaVpnService : VpnService() {
             if (attemptSettled) return
             attemptSettled = true
         }
-        Log.i(TAG, "The connection attempt failed: $reason (path=$currentPath)")
+        // Сколько длилась попытка: отмена на первой секунде и отмена после долгого ожидания — разные случаи.
+        // Пределы те же, что у tunnel_up: за ними сервер событие отвергает.
+        val ms = if (connectStartedMs > 0) (SystemClock.elapsedRealtime() - connectStartedMs).coerceIn(0L, 3_600_000L).toInt() else 0
+        Log.i(TAG, "The connection attempt failed: $reason after $ms ms (path=$currentPath)")
         queueTelemetry(event("connect_fail") {
             put("proto", currentPath); put("server_id", live.serverId); put("reason", reason); put("phase", "connect")
+            put("ms", ms)
         })
     }
 
@@ -1333,12 +1348,18 @@ open class AmneziaVpnService : VpnService() {
         // следом окно разрешения показывала уже служба VLESS. Теперь «подключается» означает одно: разрешение есть,
         // запуск туннеля начался. После «Разрешить» служба запускается заново и объявляет его как обычно.
         if (!checkPermission()) {
+            // Туннель не запускался: попытка ждёт ответа человека в системном окне разрешения. «Отключено» ниже —
+            // не сорвавшийся запуск, и итогом попытки его считать нельзя (иначе каждая новая установка давала бы
+            // ложную неудачу). После «Разрешить» подключение придёт заново, новой попыткой.
+            settleAttempt()
             protocolState.value = DISCONNECTED
             return
         }
 
         connectingDeclared = true
         protocolState.value = CONNECTING
+        // У запасного пути при переборе срок свой (SWITCH_CONNECT_TIMEOUT_MS): этот срок перебор не трогает.
+        armConnectDeadline()
 
         // Что ждать и что запускать, фиксируем здесь, в главном потоке: поля к моменту исполнения могут измениться.
         val stopJob = disconnectionJob
@@ -1387,6 +1408,35 @@ open class AmneziaVpnService : VpnService() {
         // Отключение пришлось на паузу между путями перебора: туннель уже снят, смены состояния не будет, и
         // обработчик состояний очередь событий не отправит.
         if (isDisconnected) flushTelemetry(afterDisconnect = true)
+    }
+
+    // Срок службы на подключение. Раньше «подключается» могло длиться сколько угодно: срок вело только окно и только
+    // для AmneziaWG, а без окна (автозапуск системой) и у остальных протоколов запуск, застрявший до «подключено»,
+    // не кончался ничем. По сроку попытка получает итог timeout, клиентам службы уходит ошибка, туннель снимается.
+    // В срок идёт только время, когда у устройства есть сеть: без сети туннель и не может подняться, а снять его
+    // значило бы оставить человека без VPN, который поднялся бы сам, как только сеть вернётся (телефон только что
+    // включили, VPN запущен системой). Каждый раз, когда сети нет, отсчёт начинается заново — полный срок от её
+    // появления. Срок относится к той попытке, которая его взвела: новая попытка взводит свой и отменяет прежний;
+    // попытка, которая уже не «подключается», и перебор путей его не замечают.
+    @MainThread
+    private fun armConnectDeadline() {
+        connectDeadlineJob?.cancel()
+        connectDeadlineJob = mainScope.launch {
+            var withNetworkMs = 0L
+            var networkBefore = hasUnderlyingInternet()
+            while (withNetworkMs < CONNECT_DEADLINE_MS) {
+                delay(CONNECT_DEADLINE_TICK_MS)
+                if (protocolState.value != CONNECTING || switching) return@launch
+                // Шаг идёт в счёт, только если сеть была и в его начале, и в конце: срок не короче полного.
+                val networkNow = hasUnderlyingInternet()
+                withNetworkMs = if (networkBefore && networkNow) withNetworkMs + CONNECT_DEADLINE_TICK_MS else 0L
+                networkBefore = networkNow
+            }
+            Log.w(TAG, "The tunnel did not come up in $CONNECT_DEADLINE_MS ms with the network present, the attempt is stopped")
+            failAttempt("timeout")
+            onError("Connection timeout")
+            beginDisconnect()
+        }
     }
 
     // Одна задача остановки туннеля на оба случая — отключение и перебор путей (disconnectForSwitch()).
