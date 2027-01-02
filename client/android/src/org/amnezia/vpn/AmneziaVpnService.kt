@@ -193,9 +193,12 @@ open class AmneziaVpnService : VpnService() {
     // Причина, которую окно назвало перед отключением, и когда (см. Action.DISCONNECT_REASON).
     private var windowDisconnectReason: String? = null
     private var windowDisconnectReasonAtMs = 0L
-    // Кто снял туннель в последний раз: "user" — человек (окно, плитка, уведомление), "timeout" или "dead_tunnel" —
-    // окно само, по названной причине. null — отключения по просьбе ещё не было.
-    private var lastDisconnectCause: String? = null
+    // Итог попытки подключения для сервера. Попытка — один конфиг, пришедший службе (не путь перебора). У попытки
+    // один итог: данные пошли (удачная проба либо tunnel_up дошёл до сервера), служба сама признала туннель мёртвым
+    // (tunnel_dead, дальше перебор со своим исходом) либо connect_fail с причиной (см. failAttempt). attemptSettled —
+    // итог уже есть, второго не будет; пока ни одной попытки не было, сообщать тоже не о чем. Поле — под замком
+    // telemetryQueue: итог ставят и главный поток, и потоки ввода-вывода.
+    private var attemptSettled = true
     private var switchCycles = 0
     private var currentPath: String? = null
     private var connectStartedMs = 0L
@@ -234,6 +237,9 @@ open class AmneziaVpnService : VpnService() {
         connectionJob = null
         disconnectionJob?.cancel()
         disconnectionJob = null
+        // Запуск сорвался: итог попытки — до смены состояния, чтобы отправка после «отключено» его уже застала.
+        // Сорвавшийся запасной путь итогом не станет: перебор начинается с tunnel_dead, а это уже итог попытки.
+        failAttempt("engine_error:" + engineErrorCode(e))
         protocolState.value = DISCONNECTED
         when (e) {
             is IllegalArgumentException,
@@ -439,6 +445,9 @@ open class AmneziaVpnService : VpnService() {
         Log.d(TAG, "onRevoke")
         // Calls to onRevoke() method may not happen on the main thread of the process
         mainScope.launch {
+            // Разрешение отозвали, пока данные ещё не шли (другое приложение VPN, настройки системы): это итог
+            // попытки. У работавшего туннеля итог уже есть, и событие не ставится.
+            failAttempt("engine_error:permission_revoked")
             disconnect("vpn permission revoked")
         }
     }
@@ -928,6 +937,8 @@ open class AmneziaVpnService : VpnService() {
         val aliveS = if (connectedAtMs > 0) ((SystemClock.elapsedRealtime() - connectedAtMs) / 1000).coerceIn(0L, 604_800L).toInt() else 0
         // Фаза — на момент обрыва; она же идёт во все события перерейса, который за ним последует.
         val phase = if (sessionProven) "session" else "connect"
+        // tunnel_dead — итог попытки со стороны службы: отключение, которое придёт следом, второго итога не даст.
+        settleAttempt()
         // Туннель умер, а его tunnel_up до сервера не дошёл и пробой не подтверждён: на сервер он уйти не должен.
         // От фазы не зависит: счётчики трафика для tunnel_up не доказательство (см. keepTunnelUp).
         dropUnprovenTunnelUp()
@@ -1117,7 +1128,38 @@ open class AmneziaVpnService : VpnService() {
     // события. Счётчики трафика сюда не ведут: на путях VLESS трафик самой пробы идёт по петле внутри службы и
     // попадает в оба счётчика, так что «живыми» они бывают и у туннеля, который данных не несёт.
     private fun keepTunnelUp() {
-        synchronized(telemetryQueue) { unprovenTunnelUp = null }
+        synchronized(telemetryQueue) { unprovenTunnelUp = null; attemptSettled = true }
+    }
+
+    // У попытки есть итог, и это не connect_fail.
+    private fun settleAttempt() {
+        synchronized(telemetryQueue) { attemptSettled = true }
+    }
+
+    // Попытка кончилась без рабочего туннеля: ставит connect_fail, если итога у попытки ещё нет. Без параметров
+    // живости (их не было в конфиге) сообщать некому и нечем. Неподтверждённый tunnel_up этой попытки убирают
+    // отправка после снятия туннеля и начало следующей попытки. Причины:
+    // engine_error:<код> — запуск сорвался либо разрешение VPN отозвали; user_cancel — отключил человек;
+    // timeout и dead_tunnel — туннель сняло окно (срок ожидания; его проба не прошла). Фаза всегда connect: итог
+    // есть только у попытки, в которой данные ещё не шли. Зовётся с главного потока и из обработчика сбоев запуска.
+    private fun failAttempt(reason: String) {
+        val live = nvoLiveness ?: return
+        synchronized(telemetryQueue) {
+            if (attemptSettled) return
+            attemptSettled = true
+        }
+        Log.i(TAG, "The connection attempt failed: $reason (path=$currentPath)")
+        queueTelemetry(event("connect_fail") {
+            put("proto", currentPath); put("server_id", live.serverId); put("reason", reason); put("phase", "connect")
+        })
+    }
+
+    // Короткий код сбоя запуска для сервера: без текста ошибки и адресов.
+    private fun engineErrorCode(e: Throwable): String = when {
+        e is BadConfigException || e is JSONException -> "config"
+        e is VpnStartException && e.message?.contains("permission not granted or revoked") == true -> "permission_revoked"
+        e is VpnStartException -> "start"
+        else -> "other"
     }
 
     // Убирает неотправленный tunnel_up попытки, в которой данные так и не пошли. Чужие события не трогает: в поле
@@ -1170,7 +1212,7 @@ open class AmneziaVpnService : VpnService() {
             if (code in 200..299) {
                 // Дошло сквозь туннель — значит, данные идут; убирать это событие больше незачем.
                 synchronized(telemetryQueue) {
-                    if (ev === unprovenTunnelUp) unprovenTunnelUp = null
+                    if (ev === unprovenTunnelUp) { unprovenTunnelUp = null; attemptSettled = true }
                     droppedTunnelUps.remove(ev)
                 }
                 continue
@@ -1178,7 +1220,7 @@ open class AmneziaVpnService : VpnService() {
             if (code in 400..499 && code != 408 && code != 429) {
                 Log.w(TAG, "telemetry: the server refused the event '${ev.optString("event")}' with code $code, the event is dropped")
                 synchronized(telemetryQueue) {
-                    if (ev === unprovenTunnelUp) unprovenTunnelUp = null
+                    if (ev === unprovenTunnelUp) { unprovenTunnelUp = null; attemptSettled = true }
                     droppedTunnelUps.remove(ev)
                 }
                 continue
@@ -1280,6 +1322,8 @@ open class AmneziaVpnService : VpnService() {
             // Прежний туннель сняли ради этой попытки (другой сервер), и отправки после снятия не было: его
             // неподтверждённый tunnel_up иначе ушёл бы сквозь новый, живой туннель.
             dropUnprovenTunnelUp()
+            // У новой попытки итога ещё нет.
+            synchronized(telemetryQueue) { attemptSettled = false }
         }
         connectStartedMs = SystemClock.elapsedRealtime()
 
@@ -1309,7 +1353,11 @@ open class AmneziaVpnService : VpnService() {
         }
     }
 
-    // Запоминает, кто просит снять туннель: окно по причине, названной только что, либо человек. Окно присылает
+    // Определяет, кто просит снять туннель: окно по причине, названной только что, либо человек, — и, если у попытки
+    // ещё нет итога, ставит его: user_cancel, timeout или dead_tunnel. Работающий туннель (данные шли) и перебор
+    // путей, начатый службой, итог уже имеют: их отключение события не даёт. Причина нигде не хранится, поэтому
+    // отзыв разрешения и уничтожение службы, которые снимают туннель без этой функции, чужую причину не получат.
+    // Окно присылает
     // отключение дважды — сообщением и широковещательным запросом (второй на случай, когда связь со службой
     // потеряна), а причину забирает первое из них; чтобы второе не записало «человек» поверх, запрос, пришедший
     // при уже начатом или законченном отключении, ничего не меняет.
@@ -1319,8 +1367,9 @@ open class AmneziaVpnService : VpnService() {
         val named = if (fresh) windowDisconnectReason else null
         windowDisconnectReason = null
         if (isUnknown || isDisconnected || protocolState.value == DISCONNECTING) return
-        lastDisconnectCause = named ?: "user"
-        Log.i(TAG, "Disconnect is requested, cause: $lastDisconnectCause")
+        val cause = named ?: "user"
+        Log.i(TAG, "Disconnect is requested, cause: $cause")
+        failAttempt(if (cause == "user") "user_cancel" else cause)
     }
 
     // Отключение по внешней причине: сообщение приложения, широковещательный запрос (кнопка уведомления), отзыв
