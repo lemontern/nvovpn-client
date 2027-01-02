@@ -194,6 +194,13 @@ open class AmneziaVpnService : VpnService() {
     private var sessionProven = false
     private val telemetryQueue = ArrayDeque<JSONObject>()
     private var telemetryJob: Job? = null
+    // Событие tunnel_up попытки, про которую ещё не известно, несёт ли туннель данные. Сервер считает tunnel_up
+    // доказательством связи, поэтому такое событие может уйти только сквозь сам туннель: если попытка кончилась
+    // раньше, чем прошла проба, оно убирается (см. dropUnprovenTunnelUp). Оба поля — под замком telemetryQueue.
+    private var unprovenTunnelUp: JSONObject? = null
+    // Убранные события, которые в тот миг отправлялись и в очереди не лежали: при неудаче отправки их не возвращаем.
+    // Сравнение — по самому объекту (у JSONObject своего equals нет).
+    private val droppedTunnelUps = HashSet<JSONObject>()
     private val appVersion: String by lazy(NONE) {
         try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (e: Exception) { "" }
     }
@@ -704,7 +711,9 @@ open class AmneziaVpnService : VpnService() {
         if (live != null) {
             // 01.10.2026 (аудит A-21): сервер отвергал ~21 % событий (422) — значения вне его пределов (ms ≤ 3 600 000, alive_s ≤ 604 800).
             val ms = if (connectStartedMs > 0) (connectedAtMs - connectStartedMs).coerceIn(0L, 3_600_000L).toInt() else 0
-            queueTelemetry(event("tunnel_up") { put("proto", currentPath); put("server_id", live.serverId); put("ms", ms) })
+            val up = event("tunnel_up") { put("proto", currentPath); put("server_id", live.serverId); put("ms", ms) }
+            synchronized(telemetryQueue) { unprovenTunnelUp = up }
+            queueTelemetry(up)
         }
         startLivenessJob()
         flushTelemetry()
@@ -778,7 +787,7 @@ open class AmneziaVpnService : VpnService() {
                 }
                 // Подтверждение активным пробом ЧЕРЕЗ туннель (сокет службы не protect()-ится → идёт в tun).
                 lastProbeMs = SystemClock.elapsedRealtime()
-                if (probeTunnel(live.pingUrls)) { deadSeconds = 0; failedProbes = 0; sessionProven = true; continue }
+                if (probeTunnel(live.pingUrls)) { deadSeconds = 0; failedProbes = 0; sessionProven = true; keepTunnelUp(); continue }
                 if (!isConnected || switching) continue
                 // Сеть устройства могла пропасть за время пробы — такая неудача не в счёт.
                 if (!hasUnderlyingInternet()) {
@@ -894,6 +903,9 @@ open class AmneziaVpnService : VpnService() {
         val aliveS = if (connectedAtMs > 0) ((SystemClock.elapsedRealtime() - connectedAtMs) / 1000).coerceIn(0L, 604_800L).toInt() else 0
         // Фаза — на момент обрыва; она же идёт во все события перерейса, который за ним последует.
         val phase = if (sessionProven) "session" else "connect"
+        // Туннель умер, а его tunnel_up до сервера не дошёл и пробой не подтверждён: на сервер он уйти не должен.
+        // От фазы не зависит: счётчики трафика для tunnel_up не доказательство (см. keepTunnelUp).
+        dropUnprovenTunnelUp()
         queueTelemetry(event("tunnel_dead") {
             put("proto", currentPath); put("server_id", live.serverId); put("alive_s", aliveS); put("reason", reason)
             put("phase", phase)
@@ -1076,12 +1088,34 @@ open class AmneziaVpnService : VpnService() {
         }
     }
 
+    // Проба сквозь туннель прошла: tunnel_up этой попытки остаётся в очереди насовсем и уйдёт, как остальные
+    // события. Счётчики трафика сюда не ведут: на путях VLESS трафик самой пробы идёт по петле внутри службы и
+    // попадает в оба счётчика, так что «живыми» они бывают и у туннеля, который данных не несёт.
+    private fun keepTunnelUp() {
+        synchronized(telemetryQueue) { unprovenTunnelUp = null }
+    }
+
+    // Убирает неотправленный tunnel_up попытки, в которой данные так и не пошли. Чужие события не трогает: в поле
+    // лежит только событие текущей попытки, и оно снимается, как только прошла проба или событие дошло до сервера.
+    // Если событие сейчас отправляется (в очереди его нет), отправка при неудаче его не вернёт.
+    private fun dropUnprovenTunnelUp() {
+        synchronized(telemetryQueue) {
+            val up = unprovenTunnelUp ?: return
+            unprovenTunnelUp = null
+            if (!telemetryQueue.remove(up)) droppedTunnelUps.add(up)
+            Log.d(TAG, "telemetry: tunnel_up is dropped, the tunnel carried no data")
+        }
+    }
+
     // afterDisconnect = false — туннель поднят: первая попытка сразу, сквозь него. true — туннель снят насовсем:
     // отправка идёт обычной сетью, и первая попытка тоже после паузы. Повторы прекращаются, когда состояние туннеля
     // сменилось: очередь уйдёт следующим вызовом — после снятия туннеля либо когда новый туннель поднимется.
     // Очередь живёт в памяти службы: если служба завершится раньше, неотправленное пропадёт, как и раньше.
     @MainThread
     private fun flushTelemetry(afterDisconnect: Boolean = false) {
+        // Туннель снят, а данные по нему так и не пошли: дальше очередь уходит обычной сетью, и tunnel_up этой
+        // попытки дошёл бы до сервера как доказательство связи, которой не было.
+        if (afterDisconnect) dropUnprovenTunnelUp()
         val live = nvoLiveness ?: return
         if (live.token.isEmpty() || live.apiBase.isEmpty()) return
         if (synchronized(telemetryQueue) { telemetryQueue.isEmpty() }) return
@@ -1108,12 +1142,26 @@ open class AmneziaVpnService : VpnService() {
             if (coroutineContext[Job]?.isCancelled == true) return true
             val ev = synchronized(telemetryQueue) { telemetryQueue.removeFirstOrNull() } ?: return true
             val code = postTelemetry(live, ev)
-            if (code in 200..299) continue
-            if (code in 400..499 && code != 408 && code != 429) {
-                Log.w(TAG, "telemetry: the server refused the event '${ev.optString("event")}' with code $code, the event is dropped")
+            if (code in 200..299) {
+                // Дошло сквозь туннель — значит, данные идут; убирать это событие больше незачем.
+                synchronized(telemetryQueue) {
+                    if (ev === unprovenTunnelUp) unprovenTunnelUp = null
+                    droppedTunnelUps.remove(ev)
+                }
                 continue
             }
-            synchronized(telemetryQueue) { telemetryQueue.addFirst(ev) }
+            if (code in 400..499 && code != 408 && code != 429) {
+                Log.w(TAG, "telemetry: the server refused the event '${ev.optString("event")}' with code $code, the event is dropped")
+                synchronized(telemetryQueue) {
+                    if (ev === unprovenTunnelUp) unprovenTunnelUp = null
+                    droppedTunnelUps.remove(ev)
+                }
+                continue
+            }
+            // Событие, убранное за время отправки (dropUnprovenTunnelUp), в очередь не возвращаем.
+            synchronized(telemetryQueue) {
+                if (!droppedTunnelUps.remove(ev)) telemetryQueue.addFirst(ev)
+            }
             return code != TELEMETRY_NO_ANSWER
         }
     }
@@ -1202,7 +1250,12 @@ open class AmneziaVpnService : VpnService() {
 
         // §5.7: кандидаты failover + параметры живости из connect-JSON (если есть — это новый коннект от C++).
         parseNvoExtras(config)
-        if (!switching) sessionProven = false   // новая попытка, а не перерейс: туннель ещё ничего не показал
+        if (!switching) {
+            sessionProven = false   // новая попытка, а не перерейс: туннель ещё ничего не показал
+            // Прежний туннель сняли ради этой попытки (другой сервер), и отправки после снятия не было: его
+            // неподтверждённый tunnel_up иначе ушёл бы сквозь новый, живой туннель.
+            dropUnprovenTunnelUp()
+        }
         connectStartedMs = SystemClock.elapsedRealtime()
 
         // Разрешение VPN проверяем ДО того, как объявить «подключается». Раньше порядок был обратный: служба
